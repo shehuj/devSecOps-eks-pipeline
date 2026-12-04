@@ -149,6 +149,7 @@ resource "aws_iam_role_policy_attachment" "cluster_policy" {
 }
 
 resource "aws_eks_cluster" "main" {
+  # checkov:skip=CKV_AWS_339: Checkov's hardcoded version list stops at 1.35 (and still treats extended-support 1.33 as supported). Support status is checked against AWS: aws eks describe-cluster-versions
   name    = local.cluster_name
   version = var.cluster_version
 
