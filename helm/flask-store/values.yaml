@@ -1,19 +1,42 @@
-# Default values (dev). Override per environment with values-staging.yaml / values-prod.yaml
-# Pipeline sets image.repository and image.tag via --set flags
+# Default values (dev). Override per environment with values-<env>.yaml.
+# The pipeline sets image.repository, image.tag and image.digest via --set.
 
 image:
-  repository: ""       # Set by pipeline: --set image.repository=<ECR_URL>/flask-store
-  tag: ""              # Set by pipeline: --set image.tag=${{ github.sha }}
-  pullPolicy: Always   # CKV_K8S_15: Always required; SHA tags make this safe
+  repository: talatwo-flask-store   # Placeholder; pipeline sets <ECR_URL>/<repo>
+  tag: ""              # Set by pipeline: git SHA (human-readable)
+  digest: ""           # Set by pipeline: sha256:... — when set, the pod pulls by digest (immutable)
+  pullPolicy: Always   # CKV_K8S_15; with digest pinning this is just a cheap manifest check
 
-replicaCount: 1
+replicaCount: 1        # Ignored when hpa.enabled (the HPA owns the replica count)
 
 nameOverride: ""
 fullnameOverride: ""
 
 serviceAccount:
   create: true
-  annotations: {}      # IRSA: eks.amazonaws.com/role-arn: <app_irsa_role_arn>
+  # Fixed name — the IRSA trust policy in terraform/modules/iam pins
+  # system:serviceaccount:<namespace>:flask-store
+  name: flask-store
+  annotations: {}      # eks.amazonaws.com/role-arn set by pipeline from terraform output app_irsa_role_arn
+
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "5000"
+  prometheus.io/path: /metrics
+
+env:
+  LOG_LEVEL: INFO
+  COOKIE_SECURE: "false"   # true once the ingress terminates TLS
+
+# Redis for cart storage (shared across workers and pods). Leave both empty to use the
+# in-process store — gunicorn then runs a single worker so a pod is self-consistent.
+redis:
+  url: ""                  # e.g. rediss://master.xxx.cache.amazonaws.com:6379
+  existingSecret: ""       # Secret with key REDIS_URL — preferred over url when it holds credentials
+
+gunicorn:
+  workers: 2
+  threads: 2
 
 service:
   type: ClusterIP
@@ -24,11 +47,21 @@ ingress:
   enabled: true
   className: alb
   annotations:
-    kubernetes.io/ingress.class: alb
     alb.ingress.kubernetes.io/scheme: internet-facing
     alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/healthcheck-path: /ready
+    alb.ingress.kubernetes.io/healthcheck-interval-seconds: "10"
+    alb.ingress.kubernetes.io/healthy-threshold-count: "2"
+    alb.ingress.kubernetes.io/unhealthy-threshold-count: "2"
+    alb.ingress.kubernetes.io/target-group-attributes: deregistration_delay.timeout_seconds=30
+  # TLS: set an ACM certificate ARN to serve HTTPS and redirect HTTP → HTTPS
+  tls:
+    certificateArn: ""
+    sslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+  # Optional AWS WAFv2 web ACL ARN to attach to the ALB
+  wafv2AclArn: ""
   hosts:
-    - host: ""         # Leave empty for ALB-assigned hostname
+    - host: ""         # Leave empty for the ALB-assigned hostname
       paths:
         - path: /
           pathType: Prefix
@@ -41,26 +74,49 @@ resources:
     cpu: "250m"
     memory: "256Mi"
 
+startupProbe:
+  httpGet:
+    path: /health
+    port: http
+  periodSeconds: 2
+  failureThreshold: 30
+
 livenessProbe:
   httpGet:
     path: /health
-    port: 5000
-  initialDelaySeconds: 10
+    port: http
   periodSeconds: 15
+  timeoutSeconds: 3
   failureThreshold: 3
 
 readinessProbe:
   httpGet:
-    path: /health
-    port: 5000
-  initialDelaySeconds: 5
-  periodSeconds: 10
+    path: /ready
+    port: http
+  periodSeconds: 5
+  timeoutSeconds: 3
   failureThreshold: 3
 
-# Pod security context — runs as non-root (mirrors Dockerfile USER appuser)
+# Zero-downtime rollouts behind the ALB: keep serving while the target deregisters.
+# preStop sleep must be < terminationGracePeriodSeconds; gunicorn graceful_timeout is 25s.
+preStopSleepSeconds: 15
+terminationGracePeriodSeconds: 45
+
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 0
+    maxSurge: 25%
+
+# Spread replicas across AZs and nodes (soft — never blocks scheduling)
+topologySpread:
+  enabled: true
+
+# Pod security context — runs as non-root (mirrors Dockerfile USER 10001)
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 10001    # CKV_K8S_40: high UID to avoid host conflict
+  runAsGroup: 10001
   fsGroup: 10001
   seccompProfile:
     type: RuntimeDefault  # CKV_K8S_31
@@ -84,8 +140,16 @@ pdb:
 
 automountServiceAccountToken: false  # CKV_K8S_38: app does not call the K8s API
 
+# Enforced by the VPC CNI network policy agent (enableNetworkPolicy in terraform/modules/eks)
 networkPolicy:
   enabled: true  # CKV2_K8S_6
+  # Ingress: the ALB (target-type ip) connects from inside the VPC
+  ingressCIDRs:
+    - 10.0.0.0/16
+  # Egress beyond DNS: HTTPS for AWS APIs (IRSA/STS) and Redis
+  egressPorts:
+    - 443
+    - 6379
 
 nodeSelector: {}
 tolerations: []

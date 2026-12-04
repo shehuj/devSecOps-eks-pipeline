@@ -22,3 +22,13 @@ output "oidc_provider_arn" {
   description = "EKS OIDC provider ARN (for IRSA)"
   value       = aws_iam_openid_connect_provider.eks.arn
 }
+
+output "oidc_issuer" {
+  description = "OIDC issuer host/path without scheme (for IRSA condition keys)"
+  value       = local.oidc_issuer
+}
+
+output "cluster_version" {
+  description = "Kubernetes version of the cluster"
+  value       = aws_eks_cluster.main.version
+}

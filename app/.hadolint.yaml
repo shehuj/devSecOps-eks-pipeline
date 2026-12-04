@@ -1,5 +1,6 @@
-failure-threshold: error
+failure-threshold: warning
 
 ignore:
-  # DL3018: Use --no-cache for apk (we use Alpine base which is handled by pip --no-cache-dir)
+  # DL3018 (pin apk package versions): we deliberately run `apk upgrade` to pick up
+  # the latest OS security patches; the base image itself is pinned by digest.
   - DL3018

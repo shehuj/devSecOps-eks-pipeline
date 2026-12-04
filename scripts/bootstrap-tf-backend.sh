@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # bootstrap-tf-backend.sh
 #
-# Run ONCE before `terraform init` to create the S3 state bucket and DynamoDB
-# lock table. Requires AWS CLI configured with credentials that have S3 + DynamoDB
-# permissions.
+# Run ONCE per AWS account before the first `terraform init` to create the S3
+# state bucket (and the legacy DynamoDB lock table, still referenced by
+# terraform/backend.tf during the migration to S3-native locking).
+# Safe to re-run: every step is idempotent and re-applies the hardening settings.
 #
 # Usage:
-#   chmod +x scripts/bootstrap-tf-backend.sh
-#   ./scripts/bootstrap-tf-backend.sh
+#   ./scripts/bootstrap-tf-backend.sh            # uses AWS_REGION or us-east-1
 
 set -euo pipefail
 
 BUCKET="talatwo-pipeline-tfstate"
 TABLE="talatwo-pipeline-tflock"
-REGION="us-east-1"
+REGION="${AWS_REGION:-us-east-1}"
 
 echo "==> Bootstrapping Terraform backend"
 echo "    Bucket : $BUCKET"
@@ -23,40 +23,68 @@ echo ""
 
 # ── S3 Bucket ──────────────────────────────────────────────────────────────────
 if aws s3api head-bucket --bucket "$BUCKET" 2>/dev/null; then
-  echo "[SKIP] Bucket $BUCKET already exists"
+  echo "[SKIP] Bucket $BUCKET already exists — re-applying hardening"
 else
   echo "[CREATE] S3 bucket: $BUCKET"
-  aws s3api create-bucket \
-    --bucket "$BUCKET" \
-    --region "$REGION"
-
-  # Block all public access
-  aws s3api put-public-access-block \
-    --bucket "$BUCKET" \
-    --public-access-block-configuration \
-      "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
-
-  # Enable versioning (allows state recovery)
-  aws s3api put-bucket-versioning \
-    --bucket "$BUCKET" \
-    --versioning-configuration Status=Enabled
-
-  # Enable server-side encryption
-  aws s3api put-bucket-encryption \
-    --bucket "$BUCKET" \
-    --server-side-encryption-configuration '{
-      "Rules": [{
-        "ApplyServerSideEncryptionByDefault": {
-          "SSEAlgorithm": "AES256"
-        }
-      }]
-    }'
-
-  echo "[OK] Bucket $BUCKET created and hardened"
+  if [ "$REGION" = "us-east-1" ]; then
+    aws s3api create-bucket --bucket "$BUCKET" --region "$REGION"
+  else
+    aws s3api create-bucket --bucket "$BUCKET" --region "$REGION" \
+      --create-bucket-configuration "LocationConstraint=$REGION"
+  fi
 fi
 
-# ── DynamoDB Lock Table ────────────────────────────────────────────────────────
-if aws dynamodb describe-table --table-name "$TABLE" --region "$REGION" 2>/dev/null; then
+aws s3api put-public-access-block \
+  --bucket "$BUCKET" \
+  --public-access-block-configuration \
+    "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+
+# Versioning allows state recovery after a bad apply
+aws s3api put-bucket-versioning \
+  --bucket "$BUCKET" \
+  --versioning-configuration Status=Enabled
+
+aws s3api put-bucket-encryption \
+  --bucket "$BUCKET" \
+  --server-side-encryption-configuration '{
+    "Rules": [{
+      "ApplyServerSideEncryptionByDefault": { "SSEAlgorithm": "AES256" },
+      "BucketKeyEnabled": true
+    }]
+  }'
+
+# Keep 90 days of old state versions; clean up incomplete uploads
+aws s3api put-bucket-lifecycle-configuration \
+  --bucket "$BUCKET" \
+  --lifecycle-configuration '{
+    "Rules": [{
+      "ID": "state-history",
+      "Status": "Enabled",
+      "Filter": {},
+      "NoncurrentVersionExpiration": { "NoncurrentDays": 90, "NewerNoncurrentVersions": 20 },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+    }]
+  }'
+
+# Deny any non-TLS access to state
+aws s3api put-bucket-policy \
+  --bucket "$BUCKET" \
+  --policy "{
+    \"Version\": \"2012-10-17\",
+    \"Statement\": [{
+      \"Sid\": \"DenyInsecureTransport\",
+      \"Effect\": \"Deny\",
+      \"Principal\": \"*\",
+      \"Action\": \"s3:*\",
+      \"Resource\": [\"arn:aws:s3:::$BUCKET\", \"arn:aws:s3:::$BUCKET/*\"],
+      \"Condition\": { \"Bool\": { \"aws:SecureTransport\": \"false\" } }
+    }]
+  }"
+
+echo "[OK] Bucket $BUCKET hardened"
+
+# ── DynamoDB Lock Table (legacy — remove after S3-native locking migration) ──
+if aws dynamodb describe-table --table-name "$TABLE" --region "$REGION" >/dev/null 2>&1; then
   echo "[SKIP] DynamoDB table $TABLE already exists"
 else
   echo "[CREATE] DynamoDB table: $TABLE"
@@ -74,9 +102,10 @@ fi
 
 echo ""
 echo "==> Bootstrap complete. Next steps:"
-echo "    1. Copy terraform/terraform.tfvars.example to terraform/terraform.tfvars"
-echo "    2. Fill in your values (github_org, etc.)"
-echo "    3. cd terraform && terraform init"
-echo "    4. terraform apply (first run — creates OIDC role + EKS cluster)"
-echo "    5. Copy the 'github_actions_role_arn' output to GitHub Secrets as AWS_ROLE_ARN"
-echo "    6. Copy the 'ecr_repository_url' output to GitHub Secrets as ECR_REPOSITORY"
+echo "    1. cd terraform && terraform init                       # dev"
+echo "       terraform init -backend-config=key=talatwo/<env>/terraform.tfstate   # staging/prod"
+echo "    2. terraform apply -var-file=env/<env>.tfvars"
+echo "    3. In GitHub → Settings → Environments → <env>, set:"
+echo "         secret AWS_ROLE_ARN = output github_actions_role_arn"
+echo "         var    EKS_CLUSTER_NAME, AWS_REGION, APP_IRSA_ROLE_ARN (output app_irsa_role_arn)"
+echo "    4. In GitHub → Settings → Variables (repository), set ECR_REPOSITORY = talatwo-flask-store"

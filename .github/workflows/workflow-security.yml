@@ -8,13 +8,11 @@ on:
     - cron: '0 2 * * *'   # 02:00 UTC daily
   workflow_dispatch:
 
-permissions:
-  contents: read
-  id-token: write
-  security-events: write
+permissions: {}   # granted per job
 
 env:
-  AWS_REGION: us-east-1
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'talatwo-flask-store' }}
 
 jobs:
 
@@ -22,27 +20,51 @@ jobs:
   gitleaks:
     name: Gitleaks — Full History
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0   # Full git history
+          fetch-depth: 0   # full git history
 
       - name: Run Gitleaks
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+
+  # ── Python dependency audit (catches CVEs published since the last build) ────
+  pip-audit:
+    name: pip-audit — runtime dependencies
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - name: pip-audit
+        run: |
+          pip install "$(grep '^pip-audit==' app/requirements-dev.txt)"
+          pip-audit -r app/requirements.txt --strict --desc
 
   # ── OWASP Dependency Check ────────────────────────────────────────────────────
   owasp-dep-check:
     name: OWASP Dependency Check
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
+      security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # Set an NVD_API_KEY secret (free from nvd.nist.gov) — without it the NVD
+      # download is heavily rate-limited and this job can take very long or fail.
       - name: Run OWASP Dependency Check
-        uses: dependency-check/Dependency-Check_Action@main
+        uses: dependency-check/Dependency-Check_Action@75ba02d6183445fe0761d26e836bde58b1560600 # 1.1.0
         with:
           project: flask-store
           path: app/
@@ -50,10 +72,11 @@ jobs:
           args: >
             --enableRetired
             --failOnCVSS 7
+            ${{ secrets.NVD_API_KEY != '' && format('--nvdApiKey {0}', secrets.NVD_API_KEY) || '' }}
 
       - name: Upload OWASP report artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: owasp-report-${{ github.run_id }}
           path: reports/
@@ -61,70 +84,93 @@ jobs:
 
       - name: Upload OWASP SARIF to Security tab
         if: always() && hashFiles('reports/dependency-check-report.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: reports/dependency-check-report.sarif
           category: owasp-dependency-check
 
-  # ── Trivy: scan all ECR images ────────────────────────────────────────────────
+  # ── Trivy: re-scan the most recently pushed image in ECR ──────────────────────
   trivy-ecr-scan:
-    name: Trivy — ECR Image Scan
+    name: Trivy — Latest ECR Image
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
+      id-token: write
+      security-events: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4   # for .trivyignore
+
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
         id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2
+
+      # Images are tagged with git SHAs; skip cosign signature/attestation artifacts (sha256-*.sig/.att)
+      - name: Find latest application image
+        id: latest
+        run: |
+          DIGEST=$(aws ecr describe-images \
+            --repository-name "$ECR_REPOSITORY" \
+            --filter tagStatus=TAGGED \
+            --output json \
+            | jq -r '[.imageDetails[]
+                      | select(any(.imageTags[]; startswith("sha256-") | not))]
+                     | sort_by(.imagePushedAt) | last | .imageDigest // empty')
+          if [ -z "$DIGEST" ]; then
+            echo "::warning::No application images found in $ECR_REPOSITORY"
+            exit 0
+          fi
+          echo "image=${{ steps.login-ecr.outputs.registry }}/$ECR_REPOSITORY@$DIGEST" >> "$GITHUB_OUTPUT"
 
       - name: Trivy scan — latest image
-        uses: aquasecurity/trivy-action@v0.35.0
+        if: steps.latest.outputs.image != ''
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:dev
+          image-ref: ${{ steps.latest.outputs.image }}
           format: sarif
           output: trivy-ecr-nightly.sarif
           severity: CRITICAL,HIGH,MEDIUM
-          ignore-unfixed: false    # Include fixable AND unfixed in nightly report
-          exit-code: '0'           # Don't fail — report only (alerts via SARIF)
-          scanners: vuln           # Gitleaks handles secrets; skip Trivy's built-in secret scan
+          ignore-unfixed: false    # include fixable AND unfixed in the nightly report
+          exit-code: '0'           # report only — alerts surface via the Security tab
+          trivyignores: app/.trivyignore
+          scanners: vuln
 
       - name: Upload Trivy ECR SARIF
         if: always() && hashFiles('trivy-ecr-nightly.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: trivy-ecr-nightly.sarif
           category: trivy-ecr-nightly
 
-  # ── Checkov: full repo IaC scan with CIS benchmark ───────────────────────────
+  # ── Checkov: full repo IaC scan ───────────────────────────────────────────────
   checkov-full:
-    name: Checkov — Full IaC + CIS Benchmark
+    name: Checkov — Full IaC Scan
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
+      security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Checkov full scan
-        uses: bridgecrewio/checkov-action@master
+        uses: bridgecrewio/checkov-action@fbad74212186c2f7e34d7c9ca11520926da12d14 # v12.3150.0
         with:
           directory: .
-          framework: terraform,helm,dockerfile
-          soft_fail: true       # Report only on nightly — don't block the schedule run
+          framework: terraform,helm,dockerfile,github_actions
+          soft_fail: true       # report only on nightly — don't block the schedule run
           output_format: sarif
           output_file_path: checkov-nightly.sarif
           config_file: .checkov.yaml
 
       - name: Upload Checkov nightly SARIF
         if: always() && hashFiles('checkov-nightly.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: checkov-nightly.sarif
           category: checkov-nightly

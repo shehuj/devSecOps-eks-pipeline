@@ -1,9 +1,19 @@
 name: Infrastructure — Terraform EKS Provisioning
 
-# Provisions VPC, EKS cluster, ECR, and IAM roles via Terraform.
-# Backend (S3 + DynamoDB) is bootstrapped automatically on first run.
+# PRs:            scan + validate + plan (dev), plan posted as a PR comment
+# Push to main:   scan + validate + plan (dev) → apply (needs `dev` environment approval)
+# Manual:         plan / apply / destroy for a chosen environment
+#
+# Backend (S3 bucket) is created once with scripts/bootstrap-tf-backend.sh.
+# Each GitHub environment (dev/staging/prod) should have required reviewers and
+# its own AWS_ROLE_ARN secret; AWS_REGION may be set as a var (default us-east-1).
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/workflow-infra.yml'
   push:
     branches: [main]
     paths:
@@ -11,247 +21,248 @@ on:
       - '.github/workflows/workflow-infra.yml'
   workflow_dispatch:
     inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        type: choice
+        options: [dev, staging, prod]
+        default: dev
       action:
-        description: 'Terraform action to run'
+        description: 'Terraform action'
         required: true
         type: choice
         options: [plan, apply, destroy]
         default: plan
 
-permissions:
-  contents: read
-  id-token: write          # Required for OIDC
-  pull-requests: write     # For plan comments on PRs
-  security-events: write   # SARIF upload to Security tab
-
-concurrency:
-  group: terraform-${{ github.ref }}
-  cancel-in-progress: false  # Never cancel in-flight Terraform runs
+permissions: {}   # granted per job
 
 env:
   TF_IN_AUTOMATION: true
-  AWS_REGION: ${{ secrets.AWS_REGION }}
-  TF_DIR: terraform/
+  TF_INPUT: false
+  TF_VERSION: "1.14.3"   # backend.tf needs >= 1.10 (S3-native locking)
+  TF_DIR: terraform
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  TARGET_ENV: ${{ inputs.environment || 'dev' }}
+  TF_ACTION: ${{ inputs.action || (github.event_name == 'push' && 'apply' || 'plan') }}
+
+concurrency:
+  group: terraform-${{ inputs.environment || 'dev' }}
+  cancel-in-progress: false   # never cancel an in-flight Terraform run
 
 jobs:
 
-  # ── Bootstrap Terraform Backend ─────────────────────────────────────────────
-  bootstrap-backend:
-    name: Bootstrap TF Backend (S3 + DynamoDB)
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Create S3 state bucket (idempotent)
-        run: |
-          BUCKET="talatwo-pipeline-tfstate"
-          REGION="${{ env.AWS_REGION }}"
-
-          if aws s3api head-bucket --bucket "$BUCKET" 2>/dev/null; then
-            echo "Bucket $BUCKET already exists — skipping"
-          else
-            echo "Creating bucket $BUCKET..."
-            aws s3api create-bucket \
-              --bucket "$BUCKET" \
-              --region "$REGION"
-
-            aws s3api put-public-access-block \
-              --bucket "$BUCKET" \
-              --public-access-block-configuration \
-              "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
-
-            aws s3api put-bucket-versioning \
-              --bucket "$BUCKET" \
-              --versioning-configuration Status=Enabled
-
-            aws s3api put-bucket-encryption \
-              --bucket "$BUCKET" \
-              --server-side-encryption-configuration \
-              '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
-
-            echo "Bucket $BUCKET created and hardened"
-          fi
-
-      - name: Create DynamoDB lock table (idempotent)
-        run: |
-          TABLE="talatwo-pipeline-tflock"
-          REGION="${{ env.AWS_REGION }}"
-
-          if aws dynamodb describe-table --table-name "$TABLE" --region "$REGION" 2>/dev/null; then
-            echo "Table $TABLE already exists — skipping"
-          else
-            echo "Creating DynamoDB table $TABLE..."
-            aws dynamodb create-table \
-              --table-name "$TABLE" \
-              --attribute-definitions AttributeName=LockID,AttributeType=S \
-              --key-schema AttributeName=LockID,KeyType=HASH \
-              --billing-mode PAY_PER_REQUEST \
-              --region "$REGION"
-
-            aws dynamodb wait table-exists \
-              --table-name "$TABLE" \
-              --region "$REGION"
-
-            echo "Table $TABLE ready"
-          fi
-
-  # ── IaC Security Scan ────────────────────────────────────────────────────────
+  # ── IaC Security Scan ─────────────────────────────────────────────────────────
   scan-iac:
     name: IaC Security Scan
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
+      security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Checkov — Terraform security scan
-        uses: bridgecrewio/checkov-action@master
+      - name: Checkov — Terraform (hard gate)
+        uses: bridgecrewio/checkov-action@fbad74212186c2f7e34d7c9ca11520926da12d14 # v12.3150.0
         with:
           directory: terraform/
           framework: terraform
           soft_fail: false
+          download_external_modules: false
           output_format: cli,sarif
           output_file_path: console,checkov-results.sarif
           config_file: .checkov.yaml
 
-      - name: Upload Checkov SARIF to Security tab
+      - name: Upload Checkov SARIF
         if: always() && hashFiles('checkov-results.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: checkov-results.sarif
           category: checkov
 
-      - name: Trivy — IaC config scan (advisory)
-        uses: aquasecurity/trivy-action@v0.35.0
-        continue-on-error: true   # Advisory — Checkov is the hard gate; Trivy alerts but does not block
+      - name: Trivy — Terraform config scan (advisory, SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: config
           scan-ref: terraform/
-          format: table
+          format: sarif
+          output: trivy-tf.sarif
           severity: CRITICAL,HIGH
-          exit-code: '1'
+          exit-code: '0'   # advisory — Checkov is the gate
 
-  # ── Terraform Validate ───────────────────────────────────────────────────────
+      - name: Upload Trivy SARIF
+        if: always() && hashFiles('trivy-tf.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: trivy-tf.sarif
+          category: trivy-terraform
+
+  # ── Format + Validate (no AWS access needed) ──────────────────────────────────
   tf-validate:
-    name: Terraform Validate
+    name: Terraform Format & Validate
     runs-on: ubuntu-latest
-    needs: [bootstrap-backend, scan-iac]
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: ${{ env.TF_DIR }}
-
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
-          terraform_version: "~1.9"
+          terraform_version: ${{ env.TF_VERSION }}
 
-      - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive -diff
 
-      - name: Terraform Init
-        run: terraform init -input=false
+      - name: Terraform Init (no backend)
+        run: terraform init -backend=false -lockfile=readonly
 
       - name: Terraform Validate
         run: terraform validate
 
-      - name: Terraform Format Check
-        run: terraform fmt -recursive
-
-  # ── Terraform Plan ───────────────────────────────────────────────────────────
+  # ── Plan ──────────────────────────────────────────────────────────────────────
   tf-plan:
-    name: Terraform Plan
+    name: Terraform Plan (${{ inputs.environment || 'dev' }})
     runs-on: ubuntu-latest
-    needs: tf-validate
+    needs: [scan-iac, tf-validate]
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write   # plan comment
     defaults:
       run:
         working-directory: ${{ env.TF_DIR }}
-
+    outputs:
+      has-changes: ${{ steps.plan.outputs.has-changes }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
-          terraform_version: "~1.9"
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
 
+      # Plans run without an environment (no approval needed), so they use the
+      # repository-level secrets. Prefer a read-only AWS_PLAN_ROLE_ARN (plus write
+      # access to the state lock object) — it is also what PRs from branches assume.
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN || secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Terraform Init
-        run: terraform init -input=false
+        run: |
+          # dev keeps its original state key; other environments get their own
+          if [ "$TARGET_ENV" = "dev" ]; then KEY="talatwo/terraform.tfstate"; else KEY="talatwo/$TARGET_ENV/terraform.tfstate"; fi
+          terraform init -lockfile=readonly -backend-config="key=$KEY"
 
       - name: Terraform Plan
         id: plan
         run: |
-          terraform plan \
-            -var="github_org=shehuj" \
-            -var="github_repo=devsecops-eks-pipeline" \
+          DESTROY_FLAG=""
+          if [ "$TF_ACTION" = "destroy" ]; then DESTROY_FLAG="-destroy"; fi
+          set +e
+          terraform plan $DESTROY_FLAG \
+            -var-file="env/$TARGET_ENV.tfvars" \
             -out=tfplan \
-            -input=false \
-            -detailed-exitcode
-        continue-on-error: true  # exitcode 2 = changes pending (not an error)
+            -detailed-exitcode \
+            -lock-timeout=5m
+          EXIT=$?
+          set -e
+          # 0 = no changes, 2 = changes pending, anything else = real error
+          case $EXIT in
+            0) echo "has-changes=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "has-changes=true"  >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::terraform plan failed (exit $EXIT)"; exit $EXIT ;;
+          esac
+          terraform show -no-color tfplan > plan.txt
 
       - name: Upload plan artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: terraform-plan-${{ github.sha }}
-          path: ${{ env.TF_DIR }}tfplan
+          name: terraform-plan-${{ env.TARGET_ENV }}-${{ github.run_id }}
+          path: |
+            ${{ env.TF_DIR }}/tfplan
+            ${{ env.TF_DIR }}/plan.txt
           retention-days: 5
 
-  # ── Terraform Apply ──────────────────────────────────────────────────────────
+      - name: Comment plan on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          HAS_CHANGES: ${{ steps.plan.outputs.has-changes }}
+        with:
+          script: |
+            const fs = require('fs');
+            let plan = fs.readFileSync('terraform/plan.txt', 'utf8');
+            const max = 60000;
+            if (plan.length > max) plan = plan.slice(0, max) + '\n... (truncated — see the plan artifact)';
+            const marker = '<!-- terraform-plan-dev -->';
+            const body = `${marker}\n### Terraform plan — \`dev\` ${process.env.HAS_CHANGES === 'true' ? '(changes pending)' : '(no changes)'}\n<details><summary>Show plan</summary>\n\n\`\`\`hcl\n${plan}\n\`\`\`\n</details>\n\n_Run [${context.runId}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})_`;
+            const { data: comments } = await github.rest.issues.listComments({ ...context.repo, issue_number: context.issue.number });
+            const existing = comments.find(c => c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+            }
+
+  # ── Apply (plan, apply or destroy — the saved plan decides) ──────────────────
   tf-apply:
-    name: Terraform Apply
+    name: Terraform ${{ inputs.action == 'destroy' && 'Destroy' || 'Apply' }} (${{ inputs.environment || 'dev' }})
     runs-on: ubuntu-latest
     needs: tf-plan
-    if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && (github.event_name == 'push' || inputs.action == 'apply')
-    environment: dev
+    if: >-
+      needs.tf-plan.outputs.has-changes == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push') ||
+       (github.event_name == 'workflow_dispatch' && inputs.action != 'plan'))
+    environment: ${{ inputs.environment || 'dev' }}   # configure required reviewers here
+    permissions:
+      contents: read
+      id-token: write
     defaults:
       run:
         working-directory: ${{ env.TF_DIR }}
-
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
-          terraform_version: "~1.9"
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
 
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Download plan artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: terraform-plan-${{ github.sha }}
+          name: terraform-plan-${{ env.TARGET_ENV }}-${{ github.run_id }}
           path: ${{ env.TF_DIR }}
 
       - name: Terraform Init
-        run: terraform init -input=false
+        run: |
+          if [ "$TARGET_ENV" = "dev" ]; then KEY="talatwo/terraform.tfstate"; else KEY="talatwo/$TARGET_ENV/terraform.tfstate"; fi
+          terraform init -lockfile=readonly -backend-config="key=$KEY"
 
+      # Applies exactly the reviewed plan; fails if state changed since it was made
       - name: Terraform Apply
-        run: terraform apply -input=false -auto-approve tfplan
+        run: terraform apply -lock-timeout=5m tfplan
 
       - name: Output cluster info
+        if: env.TF_ACTION != 'destroy'
         run: |
-          echo "ECR URL: $(terraform output -raw ecr_repository_url)"
-          echo "Cluster: $(terraform output -raw eks_cluster_name)"
-          echo "GHA Role ARN: $(terraform output -raw github_actions_role_arn)"
-          echo ""
-          echo "Add these to GitHub Secrets:"
-          echo "  AWS_ROLE_ARN = $(terraform output -raw github_actions_role_arn)"
-          echo "  ECR_REPOSITORY = $(terraform output -raw ecr_repository_url)"
+          {
+            echo "### Terraform outputs — $TARGET_ENV"
+            echo "| Output | Value |"
+            echo "|---|---|"
+            echo "| EKS cluster | \`$(terraform output -raw eks_cluster_name)\` |"
+            echo "| ECR repository | \`$(terraform output -raw ecr_repository_url 2>/dev/null || echo 'owned by dev stack')\` |"
+            echo "| App IRSA role (env var APP_IRSA_ROLE_ARN) | \`$(terraform output -raw app_irsa_role_arn)\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

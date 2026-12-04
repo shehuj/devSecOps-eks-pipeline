@@ -34,7 +34,7 @@ data "aws_iam_policy_document" "ecr_kms_policy" {
 
 resource "aws_kms_key" "ecr" {
   description             = "KMS key for ECR repository encryption"
-  deletion_window_in_days = 7
+  deletion_window_in_days = var.kms_deletion_window_days
   enable_key_rotation     = true
   policy                  = data.aws_iam_policy_document.ecr_kms_policy.json
 
@@ -52,7 +52,7 @@ resource "aws_kms_alias" "ecr" {
 
 resource "aws_ecr_repository" "flask_store" {
   name                 = "${var.project_name}-flask-store"
-  image_tag_mutability = "IMMUTABLE"  # CKV_AWS_51 — SHA tags are unique per build
+  image_tag_mutability = "IMMUTABLE" # CKV_AWS_51 — SHA tags are unique per build
 
   image_scanning_configuration {
     scan_on_push = true
@@ -71,21 +71,13 @@ resource "aws_ecr_repository" "flask_store" {
 resource "aws_ecr_lifecycle_policy" "flask_store" {
   repository = aws_ecr_repository.flask_store.name
 
+  # Images are tagged with the bare git SHA (no prefix), so match every tag.
+  # Each release pushes 3 tags: <sha>, sha256-<digest>.sig (cosign signature) and
+  # sha256-<digest>.att (SBOM attestation) — 90 tags ≈ the last 30 releases.
   policy = jsonencode({
     rules = [
       {
         rulePriority = 1
-        description  = "Keep last 10 tagged images"
-        selection = {
-          tagStatus   = "tagged"
-          tagPrefixList = ["sha-"]
-          countType   = "imageCountMoreThan"
-          countNumber = 10
-        }
-        action = { type = "expire" }
-      },
-      {
-        rulePriority = 2
         description  = "Expire untagged images after 1 day"
         selection = {
           tagStatus   = "untagged"
@@ -94,7 +86,32 @@ resource "aws_ecr_lifecycle_policy" "flask_store" {
           countNumber = 1
         }
         action = { type = "expire" }
+      },
+      {
+        rulePriority = 2
+        description  = "Keep the 90 most recent tags (~30 releases incl. signatures/attestations)"
+        selection = {
+          tagStatus      = "tagged"
+          tagPatternList = ["*"]
+          countType      = "imageCountMoreThan"
+          countNumber    = 90
+        }
+        action = { type = "expire" }
       }
     ]
   })
+}
+
+# Enhanced scanning (Amazon Inspector): continuous re-scans as new CVEs are published,
+# covering OS and language packages. Registry-wide setting, scoped by the filter.
+resource "aws_ecr_registry_scanning_configuration" "this" {
+  scan_type = "ENHANCED"
+
+  rule {
+    scan_frequency = "CONTINUOUS_SCAN"
+    repository_filter {
+      filter      = "${var.project_name}-*"
+      filter_type = "WILDCARD"
+    }
+  }
 }

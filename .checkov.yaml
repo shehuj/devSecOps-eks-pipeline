@@ -4,18 +4,24 @@ skip-check:
   # set at helm install via --namespace flag.
   - CKV_K8S_21
 
-  # CKV_K8S_43: Pipeline pins images to immutable git SHA tags (github.sha).
-  # Digest-based references would require knowing the digest before building,
-  # which breaks the pipeline flow.
+  # CKV_K8S_43: The pipeline deploys by digest (image.digest is set from the pushed
+  # image), but Checkov renders the chart with default values where no digest exists yet.
   - CKV_K8S_43
 
-  # CKV_AWS_39 / CKV_AWS_38: EKS public endpoint is required for GitHub Actions
-  # to run helm deploys and kubectl commands without a VPN or bastion host.
-  # Restrict public_access_cidrs to your office/runner IPs for production hardening.
+  # CKV_AWS_39 / CKV_AWS_38: EKS public endpoint is required for GitHub-hosted runners
+  # (no fixed IPs) to run helm/kubectl. Access is restricted per environment via
+  # cluster_endpoint_public_access_cidrs — set it for prod (see terraform/env/prod.tfvars).
   - CKV_AWS_39
   - CKV_AWS_38
 
-  # CKV_AWS_130: Public subnets intentionally assign public IPs — required for
-  # the NAT gateway instance and ALB nodes. EKS worker nodes run in private subnets
-  # and are not affected by this setting.
+  # CKV_AWS_130: Public subnets intentionally assign public IPs — required for the NAT
+  # gateways and ALB nodes. EKS worker nodes run in private subnets.
   - CKV_AWS_130
+
+  # CKV_DOCKER_2: Kubernetes ignores Dockerfile HEALTHCHECK; startup/liveness/readiness
+  # probes are defined in helm/flask-store/templates/deployment.yaml.
+  - CKV_DOCKER_2
+
+  # CKV_GHA_7: SLSA build-integrity check for workflow_dispatch inputs. Only the
+  # infra/cleanup workflows take inputs (environment + action); neither builds artifacts.
+  - CKV_GHA_7
