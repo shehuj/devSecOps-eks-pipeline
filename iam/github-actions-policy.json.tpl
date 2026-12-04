@@ -156,7 +156,8 @@
       "Action": ["iam:GetRole", "iam:ListRoleTags"],
       "Resource": [
         "arn:aws:iam::${ACCOUNT_ID}:role/talatwo-github-actions",
-        "arn:aws:iam::${ACCOUNT_ID}:role/aws-service-role/*"
+        "arn:aws:iam::${ACCOUNT_ID}:role/aws-service-role/*",
+        "arn:aws:iam::${ACCOUNT_ID}:role/AWSServiceRoleFor*"
       ]
     },
     {
