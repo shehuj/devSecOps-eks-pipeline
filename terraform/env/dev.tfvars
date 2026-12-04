@@ -1,6 +1,6 @@
 # Dev — cost-optimised. No secrets in this file; it is committed.
 environment                       = "dev"
-existing_github_actions_role_name = "prod-GitHubActionsRole" # TODO: switch to a dev-scoped role
+existing_github_actions_role_name = "talatwo-github-actions" # shared with the talatwo repo; permissions: iam/github-actions-policy.json.tpl
 single_nat_gateway                = true
 
 # ── Cheap dev profile ──────────────────────────────────────────────────────────
