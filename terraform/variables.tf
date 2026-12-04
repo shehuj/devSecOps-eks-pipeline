@@ -36,7 +36,7 @@ variable "github_repo" {
 variable "existing_github_actions_role_name" {
   description = "Name of the pre-existing IAM role GitHub Actions assumes for this environment (not managed by this Terraform)"
   type        = string
-  default     = "prod-GitHubActionsRole"
+  default     = "talatwo-github-actions"
 }
 
 # ── EKS ──────────────────────────────────────────────────────────────────────

@@ -168,10 +168,25 @@ The dev profile intentionally relaxes three Checkov controls that the CI gate en
 
 ## AWS IAM Role
 
-The pipeline uses OIDC — no long-lived credentials. Each environment's GitHub Actions role must:
+The pipeline uses OIDC — no long-lived credentials. All workflows assume **`talatwo-github-actions`**
+(repo secret `AWS_ROLE_ARN`), a role shared with the `shehuj/talatwo` repo:
 
-1. Trust `token.actions.githubusercontent.com` with `sub` = `repo:shehuj/devSecOps-eks-pipeline:environment:<env>` (plus `ref:refs/heads/main` for plan/build jobs that run without an environment)
-2. Have permissions for ECR, EKS, KMS, IAM, VPC, CloudWatch Logs, Budgets and the S3 state bucket
+1. **Trust:** `token.actions.githubusercontent.com`, `sub` = `repo:shehuj/devSecOps-eks-pipeline:*`
+   (and the ID-based form), alongside the `talatwo` repo's entries. Managed outside this repo.
+2. **Permissions for this pipeline:** the customer-managed policy `talatwo-devsecops-eks-pipeline`,
+   defined in [`iam/github-actions-policy.json.tpl`](iam/github-actions-policy.json.tpl). Apply changes with
+   ```bash
+   ./scripts/apply-github-actions-policy.sh --dry-run   # render, size-check, Access Analyzer
+   ./scripts/apply-github-actions-policy.sh             # create/update + attach
+   ```
+   It is scoped to `talatwo-<env>-*` IAM roles/policies, `talatwo-*` EKS clusters and ECR repos,
+   `Project=talatwo`-tagged KMS keys and EKS clusters, the project's log groups and budgets, and the
+   `talatwo-pipeline-tfstate` bucket. It cannot modify `talatwo-github-actions` itself, attach arbitrary
+   managed policies, or delete the state bucket.
+3. EC2/VPC/ELB permissions come from the role's existing `talatwo-deployer` inline policy.
+
+> Because the role is shared, this repo's workflows can use the `talatwo` project's permissions and
+> vice versa. Split into per-repo (and per-environment) roles if that coupling becomes a problem.
 
 ## Local Development
 
