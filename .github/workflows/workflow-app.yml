@@ -143,13 +143,13 @@ jobs:
           done
 
       - name: Checkov — Helm + Dockerfile scan
-        uses: bridgecrewio/checkov-action@99bb2caf247dfd9f03cf984373bc6043d4e32ebf # v12.1347.0
+        uses: bridgecrewio/checkov-action@fbad74212186c2f7e34d7c9ca11520926da12d14 # v12.3150.0
         with:
           directory: .
           framework: helm,dockerfile
           soft_fail: false
-          output_format: sarif   # this action version accepts a single format
-          output_file_path: checkov-app.sarif
+          output_format: cli,sarif
+          output_file_path: console,checkov-app.sarif
           config_file: .checkov.yaml
 
       - name: Upload Checkov SARIF
