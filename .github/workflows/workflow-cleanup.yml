@@ -188,11 +188,11 @@ jobs:
 
       - name: Refuse if other environments still have state
         run: |
-          OTHERS=$(aws s3api list-objects-v2 --bucket talatwo-pipeline-tfstate --prefix talatwo/ \
+          OTHERS=$(aws s3api list-objects-v2 --bucket talatwo-pipeline-tfstate-f9c38dd3 --prefix talatwo/ \
             --query 'Contents[].Key' --output json 2>/dev/null \
             | jq -r '.[]? | select(endswith(".tfstate"))' \
             | while read -r key; do
-                SIZE=$(aws s3 cp "s3://talatwo-pipeline-tfstate/$key" - | jq '.resources | length')
+                SIZE=$(aws s3 cp "s3://talatwo-pipeline-tfstate-f9c38dd3/$key" - | jq '.resources | length')
                 [ "$SIZE" != "0" ] && echo "$key"
               done || true)
           if [ -n "$OTHERS" ]; then
@@ -202,7 +202,7 @@ jobs:
 
       - name: Empty and delete S3 state bucket
         run: |
-          BUCKET="talatwo-pipeline-tfstate"
+          BUCKET="talatwo-pipeline-tfstate-f9c38dd3"
           echo "Emptying $BUCKET (all versions and delete markers)..."
           while true; do
             BATCH=$(aws s3api list-object-versions --bucket "$BUCKET" --max-items 1000 --output json \

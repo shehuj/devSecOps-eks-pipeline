@@ -180,7 +180,7 @@ The pipeline uses OIDC — no long-lived credentials. All workflows assume **`ta
    ```
    It is scoped to `talatwo-<env>-*` IAM roles/policies, `talatwo-*` EKS clusters and ECR repos,
    `Project=talatwo`-tagged KMS keys and EKS clusters, the project's log groups and budgets, and the
-   `talatwo-pipeline-tfstate` bucket. It cannot modify `talatwo-github-actions` itself, attach arbitrary
+   `talatwo-pipeline-tfstate-f9c38dd3` bucket. It cannot modify `talatwo-github-actions` itself, attach arbitrary
    managed policies, or delete the state bucket.
 3. EC2/VPC/ELB permissions come from the role's existing `talatwo-deployer` inline policy.
 

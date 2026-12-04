@@ -11,7 +11,7 @@
 
 terraform {
   backend "s3" {
-    bucket         = "talatwo-pipeline-tfstate"
+    bucket         = "talatwo-pipeline-tfstate-f9c38dd3"
     key            = "talatwo/terraform.tfstate"
     region         = "us-east-1"
     encrypt        = true

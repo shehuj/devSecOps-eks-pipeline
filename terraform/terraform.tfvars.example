@@ -3,4 +3,4 @@
 # (gitignored) and run:
 #   terraform plan -var-file=env/dev.tfvars
 #
-# cluster_admin_role_arns = ["arn:aws:iam::123456789012:role/MySSOAdminRole"]
+# cluster_admin_principals = ["role/MySSOAdminRole"]

@@ -1,6 +1,22 @@
 # Module orchestration — ordered by dependency chain:
 #   vpc → eks → iam (needs EKS OIDC) → addons (needs IRSA roles); ecr is independent
 
+data "aws_caller_identity" "current" {}
+
+# Looked up here rather than via module.iam (which depends on module.eks) to keep
+# the eks ↔ iam module graph acyclic for scanners.
+data "aws_iam_role" "github_actions" {
+  name = var.existing_github_actions_role_name
+}
+
+locals {
+  # Cluster admins: the CI role (always) plus any listed humans/roles
+  cluster_admin_arns = distinct(concat(
+    [data.aws_iam_role.github_actions.arn],
+    [for p in var.cluster_admin_principals : "arn:aws:iam::${data.aws_caller_identity.current.account_id}:${p}"],
+  ))
+}
+
 module "vpc" {
   source                   = "./modules/vpc"
   project_name             = var.project_name
@@ -20,7 +36,7 @@ module "eks" {
   vpc_id                     = module.vpc.vpc_id
   private_subnet_ids         = module.vpc.private_subnet_ids
   public_access_cidrs        = var.cluster_endpoint_public_access_cidrs
-  cluster_admin_role_arns    = var.cluster_admin_role_arns
+  cluster_admin_arns         = local.cluster_admin_arns
   cluster_log_retention_days = var.cluster_log_retention_days
   enable_container_insights  = var.enable_container_insights
   kms_deletion_window_days   = var.kms_deletion_window_days
@@ -53,6 +69,9 @@ module "addons" {
   lb_controller_role_arn       = module.iam.lb_controller_role_arn
   cluster_autoscaler_role_arn  = module.iam.cluster_autoscaler_role_arn
   cluster_autoscaler_image_tag = var.cluster_autoscaler_image_tag
+
+  # Wait for nodes, core add-ons and admin access entries before Helm installs
+  depends_on = [module.eks]
 }
 
 # One ECR repo for all environments: build once, promote the same digest.

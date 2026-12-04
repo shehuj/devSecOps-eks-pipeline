@@ -164,8 +164,11 @@ resource "aws_eks_cluster" "main" {
 
   # Access entries (EKS API) alongside the legacy aws-auth ConfigMap. Moving from
   # CONFIG_MAP to API_AND_CONFIG_MAP is an in-place, one-way change.
+  # No implicit admin for whoever runs the apply: every admin is an explicit access
+  # entry below, so access doesn't depend on whether CI or a person created the cluster.
   access_config {
-    authentication_mode = "API_AND_CONFIG_MAP"
+    authentication_mode                         = "API_AND_CONFIG_MAP"
+    bootstrap_cluster_creator_admin_permissions = false
   }
 
   # Envelope encryption for Kubernetes secrets (CKV_AWS_58)
@@ -184,8 +187,8 @@ resource "aws_eks_cluster" "main" {
   }
 
   lifecycle {
-    # Only honoured at creation; ignoring it prevents a forced cluster replacement
-    # on clusters created before access_config was declared.
+    # Only honoured at creation (changing it forces replacement); ignored so clusters
+    # created before it was declared aren't replaced.
     ignore_changes = [access_config[0].bootstrap_cluster_creator_admin_permissions]
   }
 
@@ -198,14 +201,14 @@ resource "aws_eks_cluster" "main" {
 # ── Cluster access (EKS access entries) ───────────────────────────────────────
 
 resource "aws_eks_access_entry" "admins" {
-  for_each      = toset(var.cluster_admin_role_arns)
+  for_each      = toset(var.cluster_admin_arns)
   cluster_name  = aws_eks_cluster.main.name
   principal_arn = each.value
   type          = "STANDARD"
 }
 
 resource "aws_eks_access_policy_association" "admins" {
-  for_each      = toset(var.cluster_admin_role_arns)
+  for_each      = toset(var.cluster_admin_arns)
   cluster_name  = aws_eks_cluster.main.name
   principal_arn = aws_eks_access_entry.admins[each.key].principal_arn
   policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"

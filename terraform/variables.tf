@@ -58,10 +58,21 @@ variable "cluster_endpoint_public_access_cidrs" {
   default     = ["0.0.0.0/0"]
 }
 
-variable "cluster_admin_role_arns" {
-  description = "IAM role ARNs granted cluster-admin through EKS access entries (e.g. the GitHub Actions deploy role, an SSO admin role). Do not include the role that created the cluster — it already has access."
+variable "cluster_admin_principals" {
+  description = <<-EOT
+    Extra IAM principals granted cluster-admin via EKS access entries, written relative
+    to the account (no account ID in the repo), e.g. ["user/alice", "role/SSOAdmin"].
+    The GitHub Actions role (existing_github_actions_role_name) is always included.
+    Whoever runs `terraform apply` locally must be listed here: the Helm add-ons are
+    installed through the Kubernetes API during the apply.
+  EOT
   type        = list(string)
   default     = []
+
+  validation {
+    condition     = alltrue([for p in var.cluster_admin_principals : can(regex("^(user|role)/[\\w+=,.@/-]+$", p))])
+    error_message = "Each entry must look like \"user/<name>\" or \"role/<name>\"."
+  }
 }
 
 variable "node_instance_types" {

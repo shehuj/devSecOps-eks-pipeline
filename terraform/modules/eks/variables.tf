@@ -65,8 +65,8 @@ variable "public_access_cidrs" {
   type        = list(string)
 }
 
-variable "cluster_admin_role_arns" {
-  description = "IAM role ARNs granted cluster-admin via access entries"
+variable "cluster_admin_arns" {
+  description = "IAM user/role ARNs granted cluster-admin via access entries"
   type        = list(string)
   default     = []
 }
