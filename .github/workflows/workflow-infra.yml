@@ -68,8 +68,8 @@ jobs:
           framework: terraform
           soft_fail: false
           download_external_modules: false
-          output_format: cli,sarif
-          output_file_path: console,checkov-results.sarif
+          output_format: sarif   # this action version accepts a single format
+          output_file_path: checkov-results.sarif
           config_file: .checkov.yaml
 
       - name: Upload Checkov SARIF

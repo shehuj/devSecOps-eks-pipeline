@@ -148,8 +148,8 @@ jobs:
           directory: .
           framework: helm,dockerfile
           soft_fail: false
-          output_format: cli,sarif
-          output_file_path: console,checkov-app.sarif
+          output_format: sarif   # this action version accepts a single format
+          output_file_path: checkov-app.sarif
           config_file: .checkov.yaml
 
       - name: Upload Checkov SARIF
