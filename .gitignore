@@ -1,8 +1,8 @@
 # Terraform
 *.tfvars
 !*.tfvars.example
+!terraform/env/*.tfvars
 .terraform/
-.terraform.lock.hcl
 *.tfstate
 *.tfstate.*
 *.tfplan
@@ -14,6 +14,8 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+.coverage
+coverage.xml
 dist/
 build/
 .venv/

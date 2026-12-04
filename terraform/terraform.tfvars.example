@@ -1,16 +1,6 @@
-# Copy this file to terraform.tfvars and fill in your values
-# NEVER commit terraform.tfvars to git (it is in .gitignore)
-
-aws_region          = "us-east-1"
-project_name        = "talatwo"
-environment         = "dev"
-github_org          = "shehuj"
-github_repo         = "devsecops-eks-pipeline"
-eks_cluster_version = "1.33"
-node_instance_type  = "t3.medium"
-node_desired_size   = 2
-node_min_size       = 1
-node_max_size       = 3
-
-# Pre-existing IAM role for GitHub Actions OIDC (not created by this Terraform)
-existing_github_actions_role_name = "prod-GitHubActionsRole"
+# Per-environment settings live in env/<env>.tfvars (committed, no secrets).
+# Use this file only for personal local overrides — copy to terraform.tfvars
+# (gitignored) and run:
+#   terraform plan -var-file=env/dev.tfvars
+#
+# cluster_admin_principals = ["role/MySSOAdminRole"]

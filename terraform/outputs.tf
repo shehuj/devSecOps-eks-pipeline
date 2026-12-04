@@ -1,6 +1,6 @@
 output "ecr_repository_url" {
   description = "ECR repository URL — used as image.repository in Helm values"
-  value       = module.ecr.repository_url
+  value       = try(module.ecr[0].repository_url, null)
 }
 
 output "eks_cluster_name" {
@@ -27,4 +27,9 @@ output "app_irsa_role_arn" {
 output "vpc_id" {
   description = "VPC ID"
   value       = module.vpc.vpc_id
+}
+
+output "eks_cluster_version" {
+  description = "EKS Kubernetes version"
+  value       = module.eks.cluster_version
 }

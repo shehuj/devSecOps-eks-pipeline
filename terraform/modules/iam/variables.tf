@@ -13,20 +13,20 @@ variable "aws_region" {
   type        = string
 }
 
-variable "github_org" {
-  description = "GitHub organization or username"
-  type        = string
-}
-
-variable "github_repo" {
-  description = "GitHub repository name"
-  type        = string
-}
-
 variable "existing_github_actions_role_name" {
   description = "Name of the pre-existing IAM role for GitHub Actions (not managed by this Terraform)"
   type        = string
-  default     = "prod-GitHubActionsRole"
+}
+
+variable "app_namespace" {
+  description = "Kubernetes namespace the app runs in"
+  type        = string
+}
+
+variable "app_service_account" {
+  description = "Kubernetes service account the app runs as (helm value serviceAccount.name)"
+  type        = string
+  default     = "flask-store"
 }
 
 variable "eks_oidc_provider_url" {
