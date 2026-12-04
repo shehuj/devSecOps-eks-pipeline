@@ -3,6 +3,10 @@ environment                       = "dev"
 existing_github_actions_role_name = "talatwo-github-actions" # shared with the talatwo repo; permissions: iam/github-actions-policy.json.tpl
 single_nat_gateway                = true
 
+# Cluster admins in addition to the GitHub Actions role (always included).
+# Account-relative names; whoever applies locally must be listed.
+cluster_admin_principals = ["user/Parah"]
+
 # ── Cheap dev profile ──────────────────────────────────────────────────────────
 # Spot nodes from two same-size (2 vCPU / 4 GiB) pools. Expect occasional node
 # reclaims: dev runs 1 replica with no PDB, so the app can blip for ~1 minute.

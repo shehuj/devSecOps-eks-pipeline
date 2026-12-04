@@ -11,7 +11,7 @@
 
 set -euo pipefail
 
-BUCKET="talatwo-pipeline-tfstate"
+BUCKET="talatwo-pipeline-tfstate-f9c38dd3"
 TABLE="talatwo-pipeline-tflock"
 REGION="${AWS_REGION:-us-east-1}"
 

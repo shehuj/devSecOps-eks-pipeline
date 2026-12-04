@@ -218,8 +218,8 @@
       "Effect": "Allow",
       "Action": ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
       "Resource": [
-        "arn:aws:s3:::talatwo-pipeline-tfstate",
-        "arn:aws:s3:::talatwo-pipeline-tfstate/talatwo/*"
+        "arn:aws:s3:::talatwo-pipeline-tfstate-f9c38dd3",
+        "arn:aws:s3:::talatwo-pipeline-tfstate-f9c38dd3/talatwo/*"
       ]
     },
     {
