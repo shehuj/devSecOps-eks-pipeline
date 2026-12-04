@@ -58,3 +58,21 @@ ServiceAccount name.
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{/*
+Container image reference — prefer the immutable digest when the pipeline provides one.
+*/}}
+{{- define "flask-store.image" -}}
+{{- if .Values.image.digest -}}
+{{ .Values.image.repository }}@{{ .Values.image.digest }}
+{{- else -}}
+{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+{{- end -}}
+{{- end }}
+
+{{/*
+True when a shared Redis cart store is configured.
+*/}}
+{{- define "flask-store.hasRedis" -}}
+{{- if or .Values.redis.url .Values.redis.existingSecret }}true{{- end }}
+{{- end }}

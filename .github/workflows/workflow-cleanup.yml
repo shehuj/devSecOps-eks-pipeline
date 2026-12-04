@@ -1,18 +1,25 @@
 name: Cleanup — Undeploy & Destroy Infrastructure
 
-# DESTRUCTIVE — tears down all AWS resources created by this pipeline.
-# Manual trigger only. Requires typing the cluster name to confirm.
-# Order: undeploy apps → drain ECR → terraform destroy → (optional) destroy backend
+# DESTRUCTIVE — tears down one environment's AWS resources.
+# Manual trigger only. Requires typing the cluster name to confirm, and runs under
+# the target GitHub environment (configure required reviewers there).
+# Order: undeploy app (so the ALB is deleted) → drain ECR (dev only) → terraform destroy
+#        → (optional) destroy the shared state backend
 
 on:
   workflow_dispatch:
     inputs:
+      environment:
+        description: 'Environment to destroy'
+        required: true
+        type: choice
+        options: [dev, staging, prod]
       confirm:
-        description: 'Type the cluster name to confirm: talatwo-dev'
+        description: 'Type the cluster name to confirm (e.g. talatwo-dev)'
         required: true
         type: string
       destroy_backend:
-        description: 'Also destroy S3 state bucket + DynamoDB lock table?'
+        description: 'Also destroy the S3 state bucket + DynamoDB lock table? (removes state for ALL environments)'
         required: true
         type: boolean
         default: false
@@ -21,11 +28,19 @@ permissions:
   contents: read
   id-token: write
 
+concurrency:
+  group: terraform-${{ inputs.environment }}   # shared with workflow-infra.yml
+  cancel-in-progress: false
+
 env:
-  AWS_REGION: ${{ secrets.AWS_REGION }}
-  EKS_CLUSTER_NAME: talatwo-dev
-  TF_DIR: terraform/
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  TARGET_ENV: ${{ inputs.environment }}
+  EKS_CLUSTER_NAME: talatwo-${{ inputs.environment }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'talatwo-flask-store' }}
+  TF_DIR: terraform
+  TF_VERSION: "1.14.3"
   TF_IN_AUTOMATION: true
+  TF_INPUT: false
 
 jobs:
 
@@ -33,90 +48,96 @@ jobs:
   confirm:
     name: Confirm Destruction
     runs-on: ubuntu-latest
-    environment: dev
-
+    environment: ${{ inputs.environment }}
     steps:
       - name: Verify confirmation input
+        env:
+          CONFIRM: ${{ inputs.confirm }}
         run: |
-          if [ "${{ inputs.confirm }}" != "${{ env.EKS_CLUSTER_NAME }}" ]; then
-            echo "ERROR: Confirmation input '${{ inputs.confirm }}' does not match '${{ env.EKS_CLUSTER_NAME }}'"
+          if [ "$CONFIRM" != "$EKS_CLUSTER_NAME" ]; then
+            echo "::error::Confirmation '$CONFIRM' does not match '$EKS_CLUSTER_NAME'"
             exit 1
           fi
-          echo "Confirmation accepted. Proceeding with teardown."
+          echo "Confirmation accepted. Proceeding with teardown of $TARGET_ENV."
 
-  # ── Step 1: Undeploy Helm releases ────────────────────────────────────────────
+  # ── Step 1: Undeploy the app (deletes its ALB via the LB controller) ─────────
   undeploy-apps:
-    name: Undeploy Helm Releases
+    name: Undeploy Helm Release
     runs-on: ubuntu-latest
     needs: confirm
-
+    environment: ${{ inputs.environment }}
     steps:
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Update kubeconfig
-        run: aws eks update-kubeconfig --name ${{ env.EKS_CLUSTER_NAME }} --region ${{ env.AWS_REGION }}
+        run: |
+          if ! aws eks describe-cluster --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION" >/dev/null 2>&1; then
+            echo "Cluster $EKS_CLUSTER_NAME not found — nothing to undeploy"
+            echo "SKIP=true" >> "$GITHUB_ENV"; exit 0
+          fi
+          aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
 
       - name: Install Helm
-        uses: azure/setup-helm@v4
+        if: env.SKIP != 'true'
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
         with:
-          version: "3.15.0"
+          version: "v3.15.4"
 
-      - name: Uninstall dev release
+      - name: Uninstall release
+        if: env.SKIP != 'true'
         run: |
-          if helm status flask-store -n dev &>/dev/null; then
-            helm uninstall flask-store -n dev --wait --timeout 3m
-            echo "Uninstalled flask-store from dev"
+          if helm status flask-store -n "$TARGET_ENV" &>/dev/null; then
+            helm uninstall flask-store -n "$TARGET_ENV" --wait --timeout 5m
+            echo "Uninstalled flask-store from $TARGET_ENV"
           else
-            echo "No dev release found — skipping"
+            echo "No release found in $TARGET_ENV — skipping"
           fi
 
+      # Namespace deletion waits for the Ingress finalizer, i.e. until the ALB is gone —
+      # otherwise its ENIs/security groups block the VPC destroy
       - name: Delete namespace
+        if: env.SKIP != 'true'
         run: |
-          if kubectl get namespace dev &>/dev/null; then
-            kubectl delete namespace dev --wait --timeout=2m
-            echo "Deleted namespace: dev"
+          if kubectl get namespace "$TARGET_ENV" &>/dev/null; then
+            kubectl delete namespace "$TARGET_ENV" --wait --timeout=5m
+            echo "Deleted namespace: $TARGET_ENV"
           else
-            echo "Namespace dev not found — skipping"
+            echo "Namespace $TARGET_ENV not found — skipping"
           fi
 
-  # ── Step 2: Drain ECR images ──────────────────────────────────────────────────
+  # ── Step 2: Drain ECR (dev owns the shared repo) ─────────────────────────────
   drain-ecr:
     name: Drain ECR Repository
     runs-on: ubuntu-latest
     needs: confirm
-
+    if: inputs.environment == 'dev'
+    environment: ${{ inputs.environment }}
     steps:
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Delete all ECR images
         run: |
-          REPO="talatwo-flask-store"
-
-          IMAGE_IDS=$(aws ecr list-images \
-            --repository-name "$REPO" \
-            --region ${{ env.AWS_REGION }} \
-            --query 'imageIds[*]' \
-            --output json 2>/dev/null || echo "[]")
-
-          if [ "$IMAGE_IDS" = "[]" ] || [ -z "$IMAGE_IDS" ]; then
-            echo "No images found in $REPO — skipping"
-            exit 0
+          echo "::warning::The ECR repo is shared by all environments — staging/prod images are deleted too."
+          if ! aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" >/dev/null 2>&1; then
+            echo "Repository $ECR_REPOSITORY not found — skipping"; exit 0
           fi
-
-          echo "Deleting all images from $REPO..."
-          aws ecr batch-delete-image \
-            --repository-name "$REPO" \
-            --region ${{ env.AWS_REGION }} \
-            --image-ids "$IMAGE_IDS"
-
+          aws ecr list-images --repository-name "$ECR_REPOSITORY" --query 'imageIds[*]' --output json > ids.json
+          TOTAL=$(jq length ids.json)
+          echo "Deleting $TOTAL image IDs from $ECR_REPOSITORY"
+          # batch-delete-image accepts at most 100 IDs per call
+          for ((i=0; i<TOTAL; i+=100)); do
+            aws ecr batch-delete-image --repository-name "$ECR_REPOSITORY" \
+              --image-ids "$(jq -c ".[$i:$((i+100))]" ids.json)" --output json \
+              | jq -r '.failures[]? | "FAILED: \(.imageId) \(.failureReason)"'
+          done
           echo "ECR repository drained"
 
   # ── Step 3: Terraform Destroy ─────────────────────────────────────────────────
@@ -124,33 +145,32 @@ jobs:
     name: Terraform Destroy
     runs-on: ubuntu-latest
     needs: [undeploy-apps, drain-ecr]
+    if: always() && needs.undeploy-apps.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.drain-ecr.result)
+    environment: ${{ inputs.environment }}
     defaults:
       run:
         working-directory: ${{ env.TF_DIR }}
-
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
-          terraform_version: "~1.9"
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
 
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Terraform Init
-        run: terraform init -input=false
+        run: |
+          if [ "$TARGET_ENV" = "dev" ]; then KEY="talatwo/terraform.tfstate"; else KEY="talatwo/$TARGET_ENV/terraform.tfstate"; fi
+          terraform init -lockfile=readonly -backend-config="key=$KEY"
 
       - name: Terraform Destroy
-        run: |
-          terraform destroy \
-            -var="github_org=shehuj" \
-            -var="github_repo=devsecops-eks-pipeline" \
-            -auto-approve \
-            -input=false
+        run: terraform destroy -var-file="env/$TARGET_ENV.tfvars" -auto-approve -lock-timeout=5m
 
   # ── Step 4 (optional): Destroy Terraform backend ─────────────────────────────
   destroy-backend:
@@ -158,45 +178,46 @@ jobs:
     runs-on: ubuntu-latest
     needs: tf-destroy
     if: inputs.destroy_backend == true
-
+    environment: ${{ inputs.environment }}
     steps:
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
+      - name: Refuse if other environments still have state
+        run: |
+          OTHERS=$(aws s3api list-objects-v2 --bucket talatwo-pipeline-tfstate --prefix talatwo/ \
+            --query 'Contents[].Key' --output json 2>/dev/null \
+            | jq -r '.[]? | select(endswith(".tfstate"))' \
+            | while read -r key; do
+                SIZE=$(aws s3 cp "s3://talatwo-pipeline-tfstate/$key" - | jq '.resources | length')
+                [ "$SIZE" != "0" ] && echo "$key"
+              done || true)
+          if [ -n "$OTHERS" ]; then
+            echo "::error::State still holds resources: $OTHERS — destroy those environments first."
+            exit 1
+          fi
+
       - name: Empty and delete S3 state bucket
         run: |
           BUCKET="talatwo-pipeline-tfstate"
-
-          echo "Emptying $BUCKET (all versions)..."
-          # Delete all object versions
-          aws s3api list-object-versions \
-            --bucket "$BUCKET" \
-            --query '{Objects: Versions[].{Key:Key,VersionId:VersionId}}' \
-            --output json 2>/dev/null | \
-          jq -c 'select(.Objects != null)' | \
-          while read -r batch; do
-            aws s3api delete-objects --bucket "$BUCKET" --delete "$batch"
+          echo "Emptying $BUCKET (all versions and delete markers)..."
+          while true; do
+            BATCH=$(aws s3api list-object-versions --bucket "$BUCKET" --max-items 1000 --output json \
+              | jq -c '{Objects: ([(.Versions // [])[], (.DeleteMarkers // [])[]] | map({Key, VersionId})), Quiet: true}')
+            [ "$(echo "$BATCH" | jq '.Objects | length')" = "0" ] && break
+            aws s3api delete-objects --bucket "$BUCKET" --delete "$BATCH" > /dev/null
           done
-
-          # Delete all delete markers
-          aws s3api list-object-versions \
-            --bucket "$BUCKET" \
-            --query '{Objects: DeleteMarkers[].{Key:Key,VersionId:VersionId}}' \
-            --output json 2>/dev/null | \
-          jq -c 'select(.Objects != null)' | \
-          while read -r batch; do
-            aws s3api delete-objects --bucket "$BUCKET" --delete "$batch"
-          done
-
-          aws s3api delete-bucket --bucket "$BUCKET" --region ${{ env.AWS_REGION }}
+          aws s3api delete-bucket --bucket "$BUCKET" --region "$AWS_REGION"
           echo "Deleted S3 bucket: $BUCKET"
 
       - name: Delete DynamoDB lock table
         run: |
           TABLE="talatwo-pipeline-tflock"
-          aws dynamodb delete-table --table-name "$TABLE" --region ${{ env.AWS_REGION }}
-          aws dynamodb wait table-not-exists --table-name "$TABLE" --region ${{ env.AWS_REGION }}
-          echo "Deleted DynamoDB table: $TABLE"
+          if aws dynamodb describe-table --table-name "$TABLE" --region "$AWS_REGION" >/dev/null 2>&1; then
+            aws dynamodb delete-table --table-name "$TABLE" --region "$AWS_REGION"
+            aws dynamodb wait table-not-exists --table-name "$TABLE" --region "$AWS_REGION"
+            echo "Deleted DynamoDB table: $TABLE"
+          fi

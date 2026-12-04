@@ -1,7 +1,11 @@
-name: App Pipeline — Scan → Build → Push → Deploy
+name: App Pipeline — Scan → Build → Sign → Deploy
 
-# Full DevSecOps pipeline: code scans run in parallel, all must pass before build.
-# Deploys to dev environment only.
+# Code scans run in parallel and all must pass before build. The image is scanned
+# before push, signed with cosign (keyless), and deployed by digest:
+#   push to dev  → dev
+#   push to main → dev → staging → prod   (staging/prod only when repo var
+#                                          ENABLE_PROMOTION == 'true'; gate them
+#                                          with required reviewers on the environments)
 
 on:
   push:
@@ -10,379 +14,366 @@ on:
       - 'app/**'
       - 'helm/**'
       - '.github/workflows/workflow-app.yml'
+      - '.github/workflows/workflow-deploy.yml'
   pull_request:
-    branches: [main]
+    branches: [main, dev]
     paths:
       - 'app/**'
       - 'helm/**'
+      - '.github/workflows/workflow-app.yml'
+      - '.github/workflows/workflow-deploy.yml'
 
-permissions:
-  contents: read
-  id-token: write          # OIDC → AWS
-  security-events: write   # SARIF upload to Security tab
-  pull-requests: write
+permissions: {}   # granted per job
 
 concurrency:
   group: app-pipeline-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  AWS_REGION: ${{ secrets.AWS_REGION }}
-  EKS_CLUSTER_NAME: talatwo-dev
-  HELM_CHART: helm/flask-store
-  ECR_REPOSITORY: talatwo-flask-store   # matches terraform modules/ecr: "${project_name}-flask-store"
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'talatwo-flask-store' }}   # terraform modules/ecr: "${project_name}-flask-store"
+  PYTHON_VERSION: "3.13"   # keep in sync with app/Dockerfile
 
-# ── Job 1: Secret Scan ─────────────────────────────────────────────────────────
 jobs:
+# ── Secret Scan ─────────────────────────────────────────────────────────────────
   secret-scan:
     name: Secret Scan (TruffleHog)
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 2   # Diff scan (current vs parent) — fast on push events; nightly full-history scan is in workflow-security.yml
+          fetch-depth: 0   # the action computes the push/PR commit range itself (handles new branches)
 
-      - name: TruffleHog — scan for leaked secrets
-        uses: trufflesecurity/trufflehog@v3.82.6
+      - name: TruffleHog — scan new commits for leaked secrets
+        uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # v3.100.1
         with:
-          path: ./
-          base: ${{ github.event.before || 'HEAD~1' }}
-          head: ${{ github.event.after || 'HEAD' }}
           extra_args: --only-verified
 
-# ── Job 2: SAST (Bandit) ───────────────────────────────────────────────────────
+# ── SAST ────────────────────────────────────────────────────────────────────────
   sast:
     name: SAST — Bandit (Python)
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.12"
+          python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install Bandit
-        run: pip install bandit==1.7.9
+        run: pip install "$(grep '^bandit==' app/requirements-dev.txt)"
 
-      - name: Run Bandit — fail on HIGH severity + HIGH confidence
+      - name: Run Bandit — fail on MEDIUM+ severity, MEDIUM+ confidence
         run: |
-          # Save JSON report (always exit 0 so the artifact uploads even on findings)
-          bandit -r app/src/ \
-            --severity-level high \
-            --confidence-level high \
-            --format json \
-            --output bandit-report.json \
-            --exit-zero
-          # Human-readable summary — non-zero exit if findings exist
-          bandit -r app/src/ \
-            --severity-level high \
-            --confidence-level high
+          bandit -r app/src/ app/gunicorn.conf.py -ll -ii -f json -o bandit-report.json --exit-zero
+          bandit -r app/src/ app/gunicorn.conf.py -ll -ii
 
       - name: Upload Bandit report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bandit-report-${{ github.sha }}
           path: bandit-report.json
           retention-days: 30
 
-# ── Job 3: SCA (Safety) ────────────────────────────────────────────────────────
+# ── SCA ─────────────────────────────────────────────────────────────────────────
   sca:
-    name: SCA — Safety
+    name: SCA — pip-audit
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.12"
+          python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Install Safety
-        run: pip install safety==2.3.5
+      - name: Install pip-audit
+        run: pip install "$(grep '^pip-audit==' app/requirements-dev.txt)"
 
-      - name: Safety — check requirements for known CVEs
+      # Blocking: any known vulnerability in a runtime dependency fails the build
+      - name: pip-audit — runtime dependencies
         run: |
-          safety check \
-            -r app/requirements.txt \
-            --json > safety-report.json
-        continue-on-error: true   # Exit 64 = vulnerabilities found — report uploads, review artifact
+          pip-audit -r app/requirements.txt --strict --desc -f json -o pip-audit-report.json || true
+          pip-audit -r app/requirements.txt --strict --desc
 
-      - name: Upload Safety report
+      - name: Upload pip-audit report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: safety-report-${{ github.sha }}
-          path: safety-report.json
+          name: pip-audit-report-${{ github.sha }}
+          path: pip-audit-report.json
           retention-days: 30
 
-
-# ── Job 4: IaC + Dockerfile Scan ──────────────────────────────────────────────
+# ── IaC + Dockerfile + Helm ─────────────────────────────────────────────────────
   iac-scan:
-    name: IaC & Dockerfile Scan
+    name: IaC, Helm & Dockerfile Scan
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
+      security-events: write   # SARIF upload
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Hadolint — Dockerfile lint
-        uses: hadolint/hadolint-action@v3.1.0
+        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
         with:
           dockerfile: app/Dockerfile
           config: app/.hadolint.yaml
-          failure-threshold: error
 
-      - name: Checkov — Terraform + Helm scan
-        uses: bridgecrewio/checkov-action@master
+      - name: Install Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: "v3.15.4"
+
+      - name: Helm lint + render — every environment
+        run: |
+          for env in dev staging prod; do
+            echo "::group::helm lint ($env)"
+            helm lint helm/flask-store --strict -f "helm/flask-store/values-$env.yaml" \
+              --set image.repository=example --set image.tag=lint
+            helm template flask-store helm/flask-store -f "helm/flask-store/values-$env.yaml" \
+              --set image.repository=example --set image.tag=lint > /dev/null
+            echo "::endgroup::"
+          done
+
+      - name: Checkov — Helm + Dockerfile scan
+        uses: bridgecrewio/checkov-action@99bb2caf247dfd9f03cf984373bc6043d4e32ebf # v12.1347.0
         with:
           directory: .
-          framework: terraform,helm
+          framework: helm,dockerfile
           soft_fail: false
-          output_format: sarif
-          output_file_path: checkov-app.sarif
+          output_format: cli,sarif
+          output_file_path: console,checkov-app.sarif
           config_file: .checkov.yaml
 
       - name: Upload Checkov SARIF
         if: always() && hashFiles('checkov-app.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: checkov-app.sarif
           category: checkov-app
 
-      - name: Trivy — IaC config scan (Helm)
-        uses: aquasecurity/trivy-action@v0.35.0
-        continue-on-error: true   # Advisory — Checkov is the hard gate for Helm misconfigs
+      - name: Trivy — Helm + Dockerfile config scan (SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: config
-          scan-ref: helm/
-          format: table
+          scan-ref: .
+          skip-dirs: terraform
+          format: sarif
+          output: trivy-config.sarif
           severity: CRITICAL,HIGH
-          exit-code: '0'
-
-      - name: Trivy — Dockerfile scan
-        uses: aquasecurity/trivy-action@v0.35.0
-        with:
-          scan-type: config
-          scan-ref: app/Dockerfile
-          format: table
-          severity: CRITICAL,HIGH
-          exit-code: '0'
+          exit-code: '0'   # Advisory — Checkov is the hard gate for misconfigurations
 
       - name: Upload Trivy config SARIF
         if: always() && hashFiles('trivy-config.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: trivy-config.sarif
           category: trivy-config
 
-# ── Job 5: Unit Tests ──────────────────────────────────────────────────────────
+# ── Unit Tests ──────────────────────────────────────────────────────────────────
   unit-tests:
     name: Unit Tests (pytest)
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.12"
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: app/requirements*.txt
 
       - name: Install dependencies
         working-directory: app/
         run: pip install -r requirements.txt -r requirements-dev.txt
 
-      - name: Run pytest
+      - name: Run pytest (coverage gate in pytest.ini)
         working-directory: app/
-        run: pytest tests/ -v --tb=short
+        run: pytest tests/ -v --tb=short --cov-report=xml
 
-# ── Job 6: Build, Scan & Push to ECR ──────────────────────────────────────────
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-${{ github.sha }}
+          path: app/coverage.xml
+          retention-days: 14
+
+# ── Build → Scan → Push → Sign ──────────────────────────────────────────────────
   build-and-push:
-    name: Build → Scan → Push (ECR)
+    name: Build → Scan → Push → Sign (ECR)
     runs-on: ubuntu-latest
     needs: [secret-scan, sast, sca, iac-scan, unit-tests]
-    if: github.event_name != 'pull_request'   # No push on PRs — scan only
+    if: github.event_name == 'push'   # PRs: scan only, nothing is pushed
+    permissions:
+      contents: read
+      id-token: write          # OIDC → AWS, and keyless cosign signing
+      security-events: write   # SARIF upload
     outputs:
-      image-uri: ${{ steps.set-image.outputs.image-uri }}
+      image-repository: ${{ steps.meta.outputs.repository }}
+      image-digest: ${{ steps.push.outputs.digest }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
         id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2
 
-      - name: Set image URI
-        id: set-image
+      - name: Image metadata
+        id: meta
         run: |
-          IMAGE="${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}"
-          echo "image-uri=$IMAGE" >> "$GITHUB_OUTPUT"
+          REPO="${{ steps.login-ecr.outputs.registry }}/${ECR_REPOSITORY}"
+          echo "repository=$REPO" >> "$GITHUB_OUTPUT"
+          echo "image=$REPO:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - name: Build Docker image
-        uses: docker/build-push-action@v6
+      - name: Build image (local, for scanning)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: app/
-          push: false           # Build locally first for scanning — push after scan passes
+          push: false
           load: true
-          tags: ${{ steps.set-image.outputs.image-uri }}
+          tags: ${{ steps.meta.outputs.image }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # Container scan BEFORE pushing to registry
-      # Step 1: Human-readable output so CVE IDs are visible in CI logs
-      - name: Trivy — container image scan (diagnostic, table)
-        uses: aquasecurity/trivy-action@v0.35.0
-        continue-on-error: true   # Non-blocking — this step exists purely for log visibility
+      # Blocking gate: fixable CRITICAL/HIGH CVEs stop the pipeline before anything is pushed.
+      # Table output first so the CVE IDs are readable in the job log.
+      - name: Trivy — image scan (blocking)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ${{ steps.set-image.outputs.image-uri }}
+          image-ref: ${{ steps.meta.outputs.image }}
           format: table
           severity: CRITICAL,HIGH
-          exit-code: '0'
+          exit-code: '1'
           ignore-unfixed: true
           trivyignores: app/.trivyignore
-          scanners: vuln   # TruffleHog handles secrets; skip Trivy's built-in secret scan
+          scanners: vuln   # TruffleHog handles secrets
 
-      # Step 2: Blocking SARIF scan — fails the pipeline on fixable CRITICAL/HIGH CVEs
-      - name: Trivy — container image scan (blocking)
-        uses: aquasecurity/trivy-action@v0.35.0
+      - name: Trivy — image scan (SARIF for Security tab)
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ${{ steps.set-image.outputs.image-uri }}
+          image-ref: ${{ steps.meta.outputs.image }}
           format: sarif
           output: trivy-image.sarif
-          severity: CRITICAL,HIGH
+          severity: CRITICAL,HIGH,MEDIUM
           exit-code: '0'
           ignore-unfixed: true
           trivyignores: app/.trivyignore
-          scanners: vuln   # TruffleHog handles secrets; skip Trivy's built-in secret scan
+          scanners: vuln
+          skip-setup-trivy: true
 
       - name: Upload Trivy image SARIF
         if: always() && hashFiles('trivy-image.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: trivy-image.sarif
           category: trivy-image
 
       - name: Trivy — generate SBOM (CycloneDX)
-        uses: aquasecurity/trivy-action@v0.35.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ${{ steps.set-image.outputs.image-uri }}
+          image-ref: ${{ steps.meta.outputs.image }}
           format: cyclonedx
-          output: sbom.json
+          output: sbom.cdx.json
+          skip-setup-trivy: true
 
       - name: Upload SBOM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sbom-${{ github.sha }}
-          path: sbom.json
+          path: sbom.cdx.json
           retention-days: 90
 
-      # Push only after scan passes — SHA tag only (IMMUTABLE repo requires unique tags)
+      # Push only after the scan passes. IMMUTABLE repo: the SHA tag is written once.
       - name: Push image to ECR
+        id: push
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
         run: |
-          docker push ${{ steps.set-image.outputs.image-uri }}
+          docker push "$IMAGE"
+          DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE" | cut -d@ -f2)
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Pushed $IMAGE ($DIGEST)"
 
-# ── Job 7: Deploy to Dev ───────────────────────────────────────────────────────
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      # Keyless signing: identity = this workflow on this ref, recorded in the public
+      # Rekor transparency log. Deploys verify it before rolling out.
+      - name: Sign image and attach SBOM attestation
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.repository }}@${{ steps.push.outputs.digest }}
+        run: |
+          cosign sign --yes "$IMAGE_REF"
+          cosign attest --yes --type cyclonedx --predicate sbom.cdx.json "$IMAGE_REF"
+
+# ── Deploy ──────────────────────────────────────────────────────────────────────
   deploy-dev:
-    name: Deploy → Dev
-    runs-on: ubuntu-latest
+    name: Dev
     needs: build-and-push
-    environment: "dev"
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/workflow-deploy.yml
+    with:
+      environment: dev
+      image-repository: ${{ needs.build-and-push.outputs.image-repository }}
+      image-digest: ${{ needs.build-and-push.outputs.image-digest }}
+      image-tag: ${{ github.sha }}
+    secrets: inherit
 
-    steps:
-      - uses: actions/checkout@v4
+  deploy-staging:
+    name: Staging
+    needs: [build-and-push, deploy-dev]
+    if: github.ref == 'refs/heads/main' && vars.ENABLE_PROMOTION == 'true'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/workflow-deploy.yml
+    with:
+      environment: staging
+      image-repository: ${{ needs.build-and-push.outputs.image-repository }}
+      image-digest: ${{ needs.build-and-push.outputs.image-digest }}
+      image-tag: ${{ github.sha }}
+    secrets: inherit
 
-      - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Update kubeconfig
-        run: aws eks update-kubeconfig --name ${{ env.EKS_CLUSTER_NAME }} --region ${{ env.AWS_REGION }}
-
-      - name: Login to Amazon ECR
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - name: Install Helm
-        uses: azure/setup-helm@v4
-        with:
-          version: "3.15.0"
-
-      - name: Helm lint
-        run: helm lint ${{ env.HELM_CHART }}
-
-      - name: Deploy to dev
-        run: |
-          helm upgrade --install flask-store ${{ env.HELM_CHART }} \
-            --namespace dev \
-            --create-namespace \
-            --values ${{ env.HELM_CHART }}/values-dev.yaml \
-            --set image.repository=${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }} \
-            --set image.tag=${{ github.sha }} \
-            --atomic \
-            --timeout 5m \
-            --wait
-
-      - name: Verify rollout
-        run: kubectl rollout status deployment/flask-store -n dev --timeout=120s
-
-# ── Job 8: Smoke Test ─────────────────────────────────────────────────────────
-  smoke-test:
-    name: Smoke Test (Dev)
-    runs-on: ubuntu-latest
-    needs: deploy-dev
-
-    steps:
-      - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Update kubeconfig
-        run: aws eks update-kubeconfig --name ${{ env.EKS_CLUSTER_NAME }} --region ${{ env.AWS_REGION }}
-
-      - name: Wait for ALB to be ready
-        run: |
-          echo "Waiting for ALB hostname..."
-          for i in $(seq 1 24); do
-            HOSTNAME=$(kubectl get ingress flask-store -n dev \
-              -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || echo "")
-            if [ -n "$HOSTNAME" ]; then
-              echo "ALB_URL=http://$HOSTNAME" >> "$GITHUB_ENV"
-              echo "ALB ready: $HOSTNAME"
-              break
-            fi
-            echo "Attempt $i/24 — waiting 10s..."
-            sleep 10
-          done
-          if [ -z "$HOSTNAME" ]; then
-            echo "ALB hostname not available after 4 minutes"
-            exit 1
-          fi
-
-      - name: Health check
-        run: |
-          echo "Testing $ALB_URL/health"
-          curl -f --retry 5 --retry-delay 10 "$ALB_URL/health"
-
-      - name: Products endpoint check
-        run: |
-          curl -f --retry 3 "$ALB_URL/products"
+  deploy-prod:
+    name: Prod
+    needs: [build-and-push, deploy-staging]
+    if: github.ref == 'refs/heads/main' && vars.ENABLE_PROMOTION == 'true'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/workflow-deploy.yml
+    with:
+      environment: prod
+      image-repository: ${{ needs.build-and-push.outputs.image-repository }}
+      image-digest: ${{ needs.build-and-push.outputs.image-digest }}
+      image-tag: ${{ github.sha }}
+    secrets: inherit

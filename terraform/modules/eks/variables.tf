@@ -47,3 +47,32 @@ variable "node_max_size" {
   description = "Maximum number of worker nodes"
   type        = number
 }
+
+variable "public_access_cidrs" {
+  description = "CIDRs allowed to reach the public API endpoint"
+  type        = list(string)
+}
+
+variable "cluster_admin_role_arns" {
+  description = "IAM role ARNs granted cluster-admin via access entries"
+  type        = list(string)
+  default     = []
+}
+
+variable "cluster_log_retention_days" {
+  description = "Retention for the control-plane log group"
+  type        = number
+  default     = 365
+}
+
+variable "enable_container_insights" {
+  description = "Install the amazon-cloudwatch-observability add-on"
+  type        = bool
+  default     = true
+}
+
+variable "kms_deletion_window_days" {
+  description = "KMS key deletion waiting period"
+  type        = number
+  default     = 30
+}

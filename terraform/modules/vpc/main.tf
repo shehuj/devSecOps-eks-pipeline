@@ -11,8 +11,8 @@ resource "aws_vpc" "main" {
   enable_dns_support   = true
 
   tags = {
-    Name                                            = "${local.cluster_name}-vpc"
-    "kubernetes.io/cluster/${local.cluster_name}"   = "shared"
+    Name                                          = "${local.cluster_name}-vpc"
+    "kubernetes.io/cluster/${local.cluster_name}" = "shared"
   }
 }
 
@@ -25,9 +25,9 @@ resource "aws_subnet" "public" {
   map_public_ip_on_launch = true
 
   tags = {
-    Name                                            = "${local.cluster_name}-public-${count.index + 1}"
-    "kubernetes.io/cluster/${local.cluster_name}"   = "shared"
-    "kubernetes.io/role/elb"                        = "1"
+    Name                                          = "${local.cluster_name}-public-${count.index + 1}"
+    "kubernetes.io/cluster/${local.cluster_name}" = "shared"
+    "kubernetes.io/role/elb"                      = "1"
   }
 }
 
@@ -38,9 +38,9 @@ resource "aws_subnet" "private" {
   availability_zone = local.azs[count.index]
 
   tags = {
-    Name                                            = "${local.cluster_name}-private-${count.index + 1}"
-    "kubernetes.io/cluster/${local.cluster_name}"   = "shared"
-    "kubernetes.io/role/internal-elb"               = "1"
+    Name                                          = "${local.cluster_name}-private-${count.index + 1}"
+    "kubernetes.io/cluster/${local.cluster_name}" = "shared"
+    "kubernetes.io/role/internal-elb"             = "1"
   }
 }
 
@@ -52,26 +52,43 @@ resource "aws_internet_gateway" "main" {
   }
 }
 
+locals {
+  nat_count = var.single_nat_gateway ? 1 : length(local.azs)
+}
+
 resource "aws_eip" "nat" {
+  count  = local.nat_count
   domain = "vpc"
 
   tags = {
-    Name = "${local.cluster_name}-nat-eip"
+    Name = "${local.cluster_name}-nat-eip-${count.index + 1}"
   }
 
   depends_on = [aws_internet_gateway.main]
 }
 
-# Single NAT in first public subnet (cost-optimized for dev/demo)
+# single_nat_gateway = true: one NAT (cost-optimised, dev). false: one NAT per AZ (prod)
 resource "aws_nat_gateway" "main" {
-  allocation_id = aws_eip.nat.id
-  subnet_id     = aws_subnet.public[0].id
+  count         = local.nat_count
+  allocation_id = aws_eip.nat[count.index].id
+  subnet_id     = aws_subnet.public[count.index].id
 
   tags = {
-    Name = "${local.cluster_name}-nat"
+    Name = "${local.cluster_name}-nat-${count.index + 1}"
   }
 
   depends_on = [aws_internet_gateway.main]
+}
+
+# Existing single-NAT resources move to index 0 — no replacement on upgrade
+moved {
+  from = aws_eip.nat
+  to   = aws_eip.nat[0]
+}
+
+moved {
+  from = aws_nat_gateway.main
+  to   = aws_nat_gateway.main[0]
 }
 
 resource "aws_route_table" "public" {
@@ -87,29 +104,36 @@ resource "aws_route_table" "public" {
   }
 }
 
+# One private route table per AZ, each routed through its own AZ's NAT when available
 resource "aws_route_table" "private" {
+  count  = length(local.azs)
   vpc_id = aws_vpc.main.id
 
   route {
     cidr_block     = "0.0.0.0/0"
-    nat_gateway_id = aws_nat_gateway.main.id
+    nat_gateway_id = aws_nat_gateway.main[var.single_nat_gateway ? 0 : count.index].id
   }
 
   tags = {
-    Name = "${local.cluster_name}-private-rt"
+    Name = "${local.cluster_name}-private-rt-${count.index + 1}"
   }
 }
 
+moved {
+  from = aws_route_table.private
+  to   = aws_route_table.private[0]
+}
+
 resource "aws_route_table_association" "public" {
-  count          = 3
+  count          = length(local.azs)
   subnet_id      = aws_subnet.public[count.index].id
   route_table_id = aws_route_table.public.id
 }
 
 resource "aws_route_table_association" "private" {
-  count          = 3
+  count          = length(local.azs)
   subnet_id      = aws_subnet.private[count.index].id
-  route_table_id = aws_route_table.private.id
+  route_table_id = aws_route_table.private[count.index].id
 }
 
 # ── Default Security Group lockdown (CKV2_AWS_12) ─────────────────────────────
@@ -168,7 +192,7 @@ data "aws_iam_policy_document" "flow_log_kms_policy" {
 
 resource "aws_kms_key" "flow_log" {
   description             = "KMS key for VPC flow log CloudWatch encryption"
-  deletion_window_in_days = 7
+  deletion_window_in_days = var.kms_deletion_window_days
   enable_key_rotation     = true
   policy                  = data.aws_iam_policy_document.flow_log_kms_policy.json
 
@@ -179,8 +203,8 @@ resource "aws_kms_key" "flow_log" {
 
 resource "aws_cloudwatch_log_group" "flow_log" {
   name              = "/aws/vpc/${local.cluster_name}/flow-logs"
-  retention_in_days = 365   # CKV_AWS_338: minimum 1 year
-  kms_key_id        = aws_kms_key.flow_log.arn  # CKV_AWS_158
+  retention_in_days = 365                      # CKV_AWS_338: minimum 1 year
+  kms_key_id        = aws_kms_key.flow_log.arn # CKV_AWS_158
 
   tags = {
     Name = "${local.cluster_name}-flow-logs"

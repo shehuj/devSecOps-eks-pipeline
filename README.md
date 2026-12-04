@@ -1,139 +1,152 @@
 # DevSecOps EKS Pipeline
 
-End-to-end DevSecOps pipeline: **code → scan → build → deploy** to AWS EKS using Terraform and GitHub Actions.
+End-to-end DevSecOps pipeline: **code → scan → build → sign → deploy** to AWS EKS using Terraform and GitHub Actions.
 
 ## Stack
 
 | Layer | Technology |
 |-------|-----------|
-| App | Python Flask (flask-store) |
-| Container registry | Amazon ECR (`talatwo-flask-store`) |
-| Container orchestration | Amazon EKS (`talatwo-dev`, Kubernetes 1.33) |
-| Infrastructure as Code | Terraform ~> 5.0 |
-| CI/CD | GitHub Actions |
-| Helm | flask-store chart (dev values) |
+| App | Python 3.13 Flask (flask-store), gunicorn, Prometheus metrics |
+| Container registry | Amazon ECR (`talatwo-flask-store`, shared by all environments) |
+| Container orchestration | Amazon EKS (`talatwo-<env>`, Kubernetes 1.33) |
+| Cluster add-ons | AWS Load Balancer Controller, metrics-server, Cluster Autoscaler, Container Insights |
+| Infrastructure as Code | Terraform >= 1.10, AWS provider ~> 5.0 |
+| CI/CD | GitHub Actions (all actions pinned to commit SHAs, Dependabot-managed) |
+| Supply chain | Trivy scan gate, CycloneDX SBOM, cosign keyless signing + verification |
 
 ## Pipeline Overview
 
 ```
-Push to main/dev
+Push to dev / main (PRs run the scan stage only)
        │
-       ├─ [secret-scan]  TruffleHog — verified secrets only
-       ├─ [sast]         Bandit — Python HIGH/HIGH severity gate
-       ├─ [sca]          Safety + Dependency Review
-       ├─ [iac-scan]     Hadolint + Checkov + Trivy config
-       └─ [unit-tests]   pytest
+       ├─ [secret-scan]  TruffleHog — verified secrets
+       ├─ [sast]         Bandit — MEDIUM+ severity/confidence gate
+       ├─ [sca]          pip-audit — any known CVE in runtime deps fails
+       ├─ [iac-scan]     Hadolint + helm lint (all envs) + Checkov gate + Trivy config (SARIF)
+       └─ [unit-tests]   pytest, 85% coverage gate
               │
               ▼ (all pass)
-       [build-and-push]  Docker build → Trivy image scan → ECR push + SBOM
+       [build-and-push]  build → Trivy gate (fixable CRITICAL/HIGH) → push → cosign sign + SBOM attestation
               │
               ▼
-       [deploy-dev]      helm upgrade --atomic → dev namespace
-              │
+       [deploy dev]      verify signature → helm --atomic by digest → smoke test → auto-rollback
+              │  (main only, when repo var ENABLE_PROMOTION=true)
               ▼
-       [smoke-test]      /health + /products curl checks
+       [deploy staging]  same image digest, environment approval
+              ▼
+       [deploy prod]     same image digest, environment approval
 ```
 
-**Infrastructure workflow** (`workflow-infra.yml`): IaC scan → tf validate → tf plan → manual approval → tf apply
-
-**Nightly workflow** (`workflow-security.yml`): Gitleaks full history + OWASP DepCheck + Trivy ECR + Checkov CIS
-
-**Cleanup workflow** (`workflow-cleanup.yml`): Manual teardown — undeploy apps → drain ECR → terraform destroy → (optional) destroy backend
-
-## Workflows Summary
+## Workflows
 
 | Workflow | Trigger | Purpose |
 |----------|---------|---------|
-| `workflow-app.yml` | Push to `main`/`dev`, PR | Secret scan + SAST + SCA + IaC scan + unit tests → build → dev → smoke test |
-| `workflow-infra.yml` | Push to `main`/`dev` (`terraform/**`), manual | IaC scan → tf validate → tf plan → manual approval → tf apply |
-| `workflow-security.yml` | Nightly 02:00 UTC, manual | Gitleaks + OWASP DepCheck + Trivy ECR + Checkov CIS benchmark |
-| `workflow-cleanup.yml` | Manual only | Undeploy Helm releases → drain ECR → terraform destroy → (optional) destroy S3/DynamoDB backend |
+| `workflow-app.yml` | Push to `main`/`dev`, PR | Scans → build → sign → deploy dev (→ staging → prod) |
+| `workflow-deploy.yml` | Called by `workflow-app.yml` | Reusable: verify signature, helm deploy by digest, smoke test, rollback |
+| `workflow-infra.yml` | PR / push to `main` (`terraform/**`), manual | Checkov + Trivy → fmt/validate → plan (PR comment) → approved apply. Manual: plan/apply/destroy per environment |
+| `workflow-security.yml` | Nightly 02:00 UTC, manual | Gitleaks history, pip-audit, OWASP DepCheck, Trivy on latest ECR image, full Checkov |
+| `workflow-cleanup.yml` | Manual only | Per-environment teardown: undeploy → (dev) drain ECR → terraform destroy → optional backend wipe |
 
 ## Repository Structure
 
 ```
-├── .github/workflows/
-│   ├── workflow-app.yml        # Main CI/CD pipeline
-│   ├── workflow-infra.yml      # Terraform EKS provisioning
-│   ├── workflow-security.yml  # Nightly deep scans
-│   └── workflow-cleanup.yml   # Full teardown (manual)
+├── .github/
+│   ├── dependabot.yml            # actions, pip, docker, terraform updates
+│   └── workflows/
 ├── app/
-│   ├── src/                    # Flask application source
-│   ├── tests/                  # pytest unit tests
-│   ├── Dockerfile              # Multi-stage, non-root, Alpine
-│   └── requirements*.txt
-├── helm/flask-store/           # Helm chart with dev values
+│   ├── src/                      # Flask app (cart store: Redis or in-process)
+│   ├── tests/
+│   ├── gunicorn.conf.py          # workers, timeouts, JSON access logs, metrics
+│   └── Dockerfile                # digest-pinned base, venv, non-root, no pip at runtime
+├── helm/flask-store/             # chart + values-{dev,staging,prod}.yaml
 ├── terraform/
+│   ├── env/{dev,staging,prod}.tfvars
 │   ├── modules/
-│   │   ├── vpc/                # VPC, 3 public + 3 private subnets, NAT
-│   │   ├── eks/                # EKS cluster, managed node group, OIDC
-│   │   ├── ecr/                # ECR repo with lifecycle policy
-│   │   └── iam/                # GitHub Actions OIDC role, IRSA role
-│   └── *.tf                    # Root module orchestration
+│   │   ├── vpc/                  # VPC, 3 public + 3 private subnets, NAT (single or per-AZ), flow logs
+│   │   ├── eks/                  # cluster, node group, access entries, add-ons, control-plane logs
+│   │   ├── iam/                  # IRSA roles: app, LB controller, cluster autoscaler
+│   │   ├── addons/               # Helm: LB controller, metrics-server, cluster autoscaler
+│   │   └── ecr/                  # repo, lifecycle, enhanced (Inspector) scanning
+│   └── *.tf
 └── scripts/
-    ├── bootstrap-tf-backend.sh # One-time S3 + DynamoDB setup
-    └── update-kubeconfig.sh    # Local kubeconfig helper
+    ├── bootstrap-tf-backend.sh   # one-time state bucket setup (idempotent)
+    └── update-kubeconfig.sh
 ```
 
 ## Quick Start
 
-### 1. Bootstrap (run once locally)
+### 1. Bootstrap the state backend (once per account)
 
 ```bash
-# Prerequisites: AWS CLI, Terraform >= 1.9, kubectl, Helm 3
-
-# Create S3 state bucket + DynamoDB lock table
-chmod +x scripts/bootstrap-tf-backend.sh
+# Prerequisites: AWS CLI, Terraform >= 1.10, kubectl, Helm 3
 ./scripts/bootstrap-tf-backend.sh
-# Creates: talatwo-pipeline-tfstate (S3) + talatwo-pipeline-tflock (DynamoDB)
-
-# Copy and fill in variables
-cp terraform/terraform.tfvars.example terraform/terraform.tfvars
-# Edit terraform.tfvars — set github_org = "shehuj"
 ```
 
-### 2. Provision Infrastructure
+### 2. Provision an environment
 
 ```bash
 cd terraform/
-terraform init
-terraform plan
-terraform apply
-# Creates: talatwo-dev EKS cluster, talatwo-flask-store ECR repo, VPC, IAM
-
-# Note the outputs — you'll need these as GitHub Secrets:
-# - github_actions_role_arn  → AWS_ROLE_ARN
-# - ecr_repository_url       → ECR_REPOSITORY
+terraform init                                                        # dev
+# terraform init -backend-config="key=talatwo/prod/terraform.tfstate"  # staging/prod
+terraform plan  -var-file=env/dev.tfvars
+terraform apply -var-file=env/dev.tfvars
 ```
 
-### 3. Configure GitHub Secrets
+Or use **Actions → Infrastructure → Run workflow** and pick the environment + action.
 
-In your repo → Settings → Secrets and variables → Actions:
+> The dev stack owns account-wide resources (ECR repo, ECR scanning config), so apply dev first.
+
+### 3. Configure GitHub
+
+**Repository secrets**
 
 | Secret | Value |
 |--------|-------|
-| `AWS_REGION` | `us-east-1` |
-| `AWS_ROLE_ARN` | Output from `terraform output github_actions_role_arn` |
+| `AWS_ROLE_ARN` | Default deploy role (used by nightly scans and as fallback) |
+| `AWS_PLAN_ROLE_ARN` | *(optional, recommended)* read-only role used for `terraform plan` |
+| `NVD_API_KEY` | *(optional)* speeds up the nightly OWASP Dependency Check |
 
-### 4. Configure GitHub Environment
+**Repository variables**
 
-Settings → Environments → Create:
-- `dev` — add yourself as required reviewer (gates deploys and cleanup)
+| Variable | Value |
+|----------|-------|
+| `AWS_REGION` | default `us-east-1` |
+| `ECR_REPOSITORY` | default `talatwo-flask-store` |
+| `ENABLE_PROMOTION` | `true` once staging/prod clusters exist |
 
-### 5. Push and watch the pipeline
+**Environments** `dev`, `staging`, `prod` (Settings → Environments). Add **required reviewers** (at least on staging/prod; on dev too if you want infra applies gated) and set per environment:
+
+| Name | Kind | Value |
+|------|------|-------|
+| `AWS_ROLE_ARN` | secret | role for this environment (trust `repo:<org>/<repo>:environment:<env>`) |
+| `EKS_CLUSTER_NAME` | var | default `talatwo-<env>` |
+| `APP_IRSA_ROLE_ARN` | var | `terraform output app_irsa_role_arn` |
+| `APP_URL` | var | *(optional)* public URL for smoke tests, e.g. `https://shop.example.com` |
+
+**Branch protection** on `main` and `dev`: require PRs, the scan jobs and the Terraform plan to pass.
+
+### 4. Push
 
 ```bash
-git add .
-git commit -m "initial commit"
 git push origin dev
 ```
 
+## Before go-live (prod checklist)
+
+- [ ] Restrict `cluster_endpoint_public_access_cidrs` in `env/prod.tfvars` (or deploy from self-hosted runners in the VPC)
+- [ ] Set `ingress.tls.certificateArn`, a real host and `ingress.wafv2AclArn` in `values-prod.yaml`
+- [ ] Provision Redis (e.g. ElastiCache with TLS) and set `redis.existingSecret` — without it carts are per-pod and lost on restart
+- [ ] Use separate, least-privilege GitHub Actions roles per environment
+- [ ] Set `monthly_budget_usd` / `budget_alert_emails` and activate the `Environment` cost-allocation tag
+- [ ] After the first dev apply, set `adopt_existing_cluster_log_group = false` in `env/dev.tfvars`
+- [ ] Once the vpc-cni add-on runs with its IRSA role, remove the `node_cni` policy attachment (see TODO in `modules/eks/main.tf`)
+
 ## AWS IAM Role
 
-The pipeline uses OIDC — no long-lived credentials. The role `prod-GitHubActionsRole` must:
+The pipeline uses OIDC — no long-lived credentials. Each environment's GitHub Actions role must:
 
-1. Have a trust policy that allows `repo:shehuj/devSecOps-eks-pipeline:*`
-2. Have the `TerraformDeploy` inline policy attached (covers ECR, EKS, KMS, IAM, VPC, CloudWatch Logs, S3, DynamoDB)
+1. Trust `token.actions.githubusercontent.com` with `sub` = `repo:shehuj/devSecOps-eks-pipeline:environment:<env>` (plus `ref:refs/heads/main` for plan/build jobs that run without an environment)
+2. Have permissions for ECR, EKS, KMS, IAM, VPC, CloudWatch Logs, Budgets and the S3 state bucket
 
 ## Local Development
 
@@ -142,50 +155,32 @@ cd app/
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt -r requirements-dev.txt
 
-# Run tests
-pytest tests/ -v
+pytest                      # tests + coverage gate
+python -m src.app           # http://127.0.0.1:5000/products
 
-# Run locally
-python -m src.app
-# → http://localhost:5000/health
-# → http://localhost:5000/products
+# or the production image
+docker build -t flask-store app/
+docker run --rm --read-only --tmpfs /tmp -p 5000:5000 flask-store
 ```
+
+Endpoints: `/health` (liveness), `/ready` (readiness — checks Redis), `/metrics` (Prometheus), `/products`, `/products/<id>`, `/cart` (GET/POST, per-client via `cart_id` cookie).
 
 ## Accessing the Cluster
 
 ```bash
-./scripts/update-kubeconfig.sh
-kubectl get nodes
+./scripts/update-kubeconfig.sh --env dev
 kubectl get pods -n dev
 ```
 
 ## Teardown
 
-To destroy all AWS resources when done:
+1. **Actions → Cleanup — Undeploy & Destroy Infrastructure → Run workflow**
+2. Pick the environment and type its cluster name (e.g. `talatwo-dev`) to confirm
+3. Check **destroy backend** only for a full wipe — it refuses while any environment still has resources in state
+4. Approve the environment gate
 
-1. Go to **Actions → Cleanup — Undeploy & Destroy Infrastructure → Run workflow**
-2. Type `talatwo-dev` in the confirmation field
-3. Check **"Also destroy S3 state bucket + DynamoDB lock table?"** only if you want a full wipe
-4. Approve the `dev` environment gate when prompted
-
-**Teardown order:**
-
-```
-confirm (dev gate)
-       │
-       ├─ [undeploy-apps]  helm uninstall dev → delete namespace
-       ├─ [drain-ecr]      delete all ECR image versions
-       │
-       └──────────────────── both complete ────────────────────┐
-                                                               │
-                                                        [tf-destroy]
-                                                        terraform destroy
-                                                        (EKS, VPC, IAM, ECR)
-                                                               │
-                                                    [destroy-backend] ← optional
-                                                    delete S3 + DynamoDB
-```
+Destroying **dev** also drains the shared ECR repo — destroy staging/prod first if they still need their images.
 
 ## Security Controls
 
-See [SECURITY.md](SECURITY.md) for the full scan gate matrix and infrastructure hardening details.
+See [SECURITY.md](SECURITY.md) for the scan gate matrix and hardening details.

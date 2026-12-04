@@ -12,3 +12,8 @@ output "private_subnet_ids" {
   description = "List of private subnet IDs (for EKS node groups)"
   value       = aws_subnet.private[*].id
 }
+
+output "vpc_cidr" {
+  description = "VPC CIDR block"
+  value       = aws_vpc.main.cidr_block
+}

@@ -22,6 +22,9 @@ resource "aws_iam_role_policy_attachment" "node_worker" {
   policy_arn = "arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy"
 }
 
+# TODO(follow-up): remove once the vpc-cni add-on is running with its IRSA role
+# (aws_iam_role.vpc_cni below) — AWS recommends the CNI policy not live on nodes.
+# Kept for this rollout so aws-node never loses permissions mid-apply.
 resource "aws_iam_role_policy_attachment" "node_cni" {
   role       = aws_iam_role.node.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy"
@@ -65,11 +68,33 @@ data "aws_iam_policy_document" "eks_kms_policy" {
     ]
     resources = ["*"]
   }
+
+  statement {
+    sid    = "AllowCloudWatchLogs"
+    effect = "Allow"
+    principals {
+      type        = "Service"
+      identifiers = ["logs.${var.aws_region}.amazonaws.com"]
+    }
+    actions = [
+      "kms:Encrypt*",
+      "kms:Decrypt*",
+      "kms:ReEncrypt*",
+      "kms:GenerateDataKey*",
+      "kms:Describe*",
+    ]
+    resources = ["*"]
+    condition {
+      test     = "ArnLike"
+      variable = "kms:EncryptionContext:aws:logs:arn"
+      values   = ["arn:aws:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/eks/${local.cluster_name}/cluster"]
+    }
+  }
 }
 
 resource "aws_kms_key" "eks_secrets" {
   description             = "KMS key for EKS secrets encryption"
-  deletion_window_in_days = 7
+  deletion_window_in_days = var.kms_deletion_window_days
   enable_key_rotation     = true
   policy                  = data.aws_iam_policy_document.eks_kms_policy.json
 
@@ -84,6 +109,22 @@ resource "aws_kms_alias" "eks_secrets" {
 }
 
 # ── EKS Cluster ───────────────────────────────────────────────────────────────
+
+locals {
+  cluster_name = "${var.project_name}-${var.environment}"
+}
+
+# Control-plane log group, created before the cluster so EKS doesn't auto-create
+# one with infinite retention and no CMK encryption.
+resource "aws_cloudwatch_log_group" "cluster" {
+  name              = "/aws/eks/${local.cluster_name}/cluster"
+  retention_in_days = var.cluster_log_retention_days
+  kms_key_id        = aws_kms_key.eks_secrets.arn
+
+  tags = {
+    Name = "${local.cluster_name}-control-plane-logs"
+  }
+}
 
 resource "aws_iam_role" "cluster" {
   name = "${var.project_name}-${var.environment}-eks-cluster-role"
@@ -108,15 +149,22 @@ resource "aws_iam_role_policy_attachment" "cluster_policy" {
 }
 
 resource "aws_eks_cluster" "main" {
-  name    = "${var.project_name}-${var.environment}"
+  name    = local.cluster_name
   version = var.cluster_version
 
   role_arn = aws_iam_role.cluster.arn
 
   vpc_config {
-    subnet_ids              = concat(var.private_subnet_ids, [])
+    subnet_ids              = var.private_subnet_ids
     endpoint_private_access = true
     endpoint_public_access  = true
+    public_access_cidrs     = var.public_access_cidrs
+  }
+
+  # Access entries (EKS API) alongside the legacy aws-auth ConfigMap. Moving from
+  # CONFIG_MAP to API_AND_CONFIG_MAP is an in-place, one-way change.
+  access_config {
+    authentication_mode = "API_AND_CONFIG_MAP"
   }
 
   # Envelope encryption for Kubernetes secrets (CKV_AWS_58)
@@ -134,9 +182,36 @@ resource "aws_eks_cluster" "main" {
     Name = "${var.project_name}-${var.environment}"
   }
 
+  lifecycle {
+    # Only honoured at creation; ignoring it prevents a forced cluster replacement
+    # on clusters created before access_config was declared.
+    ignore_changes = [access_config[0].bootstrap_cluster_creator_admin_permissions]
+  }
+
   depends_on = [
     aws_iam_role_policy_attachment.cluster_policy,
+    aws_cloudwatch_log_group.cluster,
   ]
+}
+
+# ── Cluster access (EKS access entries) ───────────────────────────────────────
+
+resource "aws_eks_access_entry" "admins" {
+  for_each      = toset(var.cluster_admin_role_arns)
+  cluster_name  = aws_eks_cluster.main.name
+  principal_arn = each.value
+  type          = "STANDARD"
+}
+
+resource "aws_eks_access_policy_association" "admins" {
+  for_each      = toset(var.cluster_admin_role_arns)
+  cluster_name  = aws_eks_cluster.main.name
+  principal_arn = aws_eks_access_entry.admins[each.key].principal_arn
+  policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+
+  access_scope {
+    type = "cluster"
+  }
 }
 
 # ── OIDC Provider for IRSA ────────────────────────────────────────────────────
@@ -182,31 +257,143 @@ resource "aws_eks_node_group" "main" {
     Name = "${var.project_name}-${var.environment}-nodes"
   }
 
+  # Cluster Autoscaler owns desired_size after creation
+  lifecycle {
+    ignore_changes = [scaling_config[0].desired_size]
+  }
+
   depends_on = [
     aws_iam_role_policy_attachment.node_worker,
     aws_iam_role_policy_attachment.node_cni,
     aws_iam_role_policy_attachment.node_ecr,
+    aws_eks_addon.vpc_cni,
+    aws_eks_addon.kube_proxy,
   ]
 }
 
 # ── EKS Add-ons ───────────────────────────────────────────────────────────────
+# Versions resolve to the latest build compatible with the cluster version, so a
+# cluster upgrade also moves add-ons forward on the next apply.
 
-resource "aws_eks_addon" "coredns" {
-  cluster_name                = aws_eks_cluster.main.name
-  addon_name                  = "coredns"
-  resolve_conflicts_on_create = "OVERWRITE"
-
-  depends_on = [aws_eks_node_group.main]
+locals {
+  oidc_issuer = replace(aws_eks_cluster.main.identity[0].oidc[0].issuer, "https://", "")
 }
 
-resource "aws_eks_addon" "kube_proxy" {
-  cluster_name                = aws_eks_cluster.main.name
-  addon_name                  = "kube-proxy"
-  resolve_conflicts_on_create = "OVERWRITE"
+data "aws_eks_addon_version" "this" {
+  for_each           = toset(["coredns", "kube-proxy", "vpc-cni", "amazon-cloudwatch-observability"])
+  addon_name         = each.key
+  kubernetes_version = aws_eks_cluster.main.version
+  most_recent        = true
+}
+
+# IRSA role for the VPC CNI (aws-node) — scoped to its service account
+data "aws_iam_policy_document" "vpc_cni_assume" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.eks.arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "${local.oidc_issuer}:sub"
+      values   = ["system:serviceaccount:kube-system:aws-node"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "${local.oidc_issuer}:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "vpc_cni" {
+  name               = "${local.cluster_name}-vpc-cni-irsa"
+  assume_role_policy = data.aws_iam_policy_document.vpc_cni_assume.json
+}
+
+resource "aws_iam_role_policy_attachment" "vpc_cni" {
+  role       = aws_iam_role.vpc_cni.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy"
 }
 
 resource "aws_eks_addon" "vpc_cni" {
   cluster_name                = aws_eks_cluster.main.name
   addon_name                  = "vpc-cni"
+  addon_version               = data.aws_eks_addon_version.this["vpc-cni"].version
+  service_account_role_arn    = aws_iam_role.vpc_cni.arn
   resolve_conflicts_on_create = "OVERWRITE"
+  resolve_conflicts_on_update = "OVERWRITE"
+
+  # Turns on the network policy agent so Kubernetes NetworkPolicies are enforced
+  configuration_values = jsonencode({
+    enableNetworkPolicy = "true"
+  })
+
+  depends_on = [aws_iam_role_policy_attachment.vpc_cni]
+}
+
+resource "aws_eks_addon" "kube_proxy" {
+  cluster_name                = aws_eks_cluster.main.name
+  addon_name                  = "kube-proxy"
+  addon_version               = data.aws_eks_addon_version.this["kube-proxy"].version
+  resolve_conflicts_on_create = "OVERWRITE"
+  resolve_conflicts_on_update = "OVERWRITE"
+}
+
+resource "aws_eks_addon" "coredns" {
+  cluster_name                = aws_eks_cluster.main.name
+  addon_name                  = "coredns"
+  addon_version               = data.aws_eks_addon_version.this["coredns"].version
+  resolve_conflicts_on_create = "OVERWRITE"
+  resolve_conflicts_on_update = "OVERWRITE"
+
+  depends_on = [aws_eks_node_group.main]
+}
+
+# Container Insights (CloudWatch agent + Fluent Bit) with its own IRSA role
+data "aws_iam_policy_document" "cloudwatch_agent_assume" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.eks.arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "${local.oidc_issuer}:sub"
+      values   = ["system:serviceaccount:amazon-cloudwatch:cloudwatch-agent"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "${local.oidc_issuer}:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "cloudwatch_agent" {
+  count              = var.enable_container_insights ? 1 : 0
+  name               = "${local.cluster_name}-cloudwatch-agent-irsa"
+  assume_role_policy = data.aws_iam_policy_document.cloudwatch_agent_assume.json
+}
+
+resource "aws_iam_role_policy_attachment" "cloudwatch_agent" {
+  count      = var.enable_container_insights ? 1 : 0
+  role       = aws_iam_role.cloudwatch_agent[0].name
+  policy_arn = "arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy"
+}
+
+resource "aws_eks_addon" "cloudwatch_observability" {
+  count                       = var.enable_container_insights ? 1 : 0
+  cluster_name                = aws_eks_cluster.main.name
+  addon_name                  = "amazon-cloudwatch-observability"
+  addon_version               = data.aws_eks_addon_version.this["amazon-cloudwatch-observability"].version
+  service_account_role_arn    = aws_iam_role.cloudwatch_agent[0].arn
+  resolve_conflicts_on_create = "OVERWRITE"
+  resolve_conflicts_on_update = "OVERWRITE"
+
+  depends_on = [aws_eks_node_group.main, aws_iam_role_policy_attachment.cloudwatch_agent]
 }

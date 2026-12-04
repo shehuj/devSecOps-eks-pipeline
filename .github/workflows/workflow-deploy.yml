@@ -1,0 +1,152 @@
+name: Deploy (reusable)
+
+# Deploys one already-built, signed image (by digest) to one environment, then smoke-tests it.
+# Called from workflow-app.yml for dev → staging → prod.
+#
+# Per-environment configuration (GitHub → Settings → Environments → <env>):
+#   secret AWS_ROLE_ARN        — deploy role (falls back to the repository-level secret)
+#   var    AWS_REGION          — default us-east-1
+#   var    EKS_CLUSTER_NAME    — default talatwo-<env>
+#   var    APP_IRSA_ROLE_ARN   — terraform output app_irsa_role_arn (optional)
+#   var    APP_URL             — public URL for smoke tests (optional; default: ALB hostname over http)
+# Add required reviewers on the staging/prod environments to gate promotion.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+      image-repository:
+        required: true
+        type: string
+      image-digest:
+        required: true
+        type: string
+      image-tag:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  HELM_CHART: helm/flask-store
+  RELEASE: flask-store
+
+jobs:
+  deploy:
+    name: Deploy → ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME || format('talatwo-{0}', inputs.environment) }}
+      NAMESPACE: ${{ inputs.environment }}
+      IMAGE_REF: ${{ inputs.image-repository }}@${{ inputs.image-digest }}
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      # Only deploy images this repository's pipeline built and signed
+      - name: Verify image signature
+        run: |
+          cosign verify "$IMAGE_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/\.github/workflows/workflow-app\.yml@refs/heads/(main|dev)$" \
+            > /dev/null
+          echo "Signature verified for $IMAGE_REF"
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
+
+      - name: Install Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: "v3.15.4"
+
+      - name: Prepare namespace
+        run: |
+          kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+          # ALB pod readiness gates: pods only count as Ready once the ALB target is healthy
+          kubectl label namespace "$NAMESPACE" elbv2.k8s.aws/pod-readiness-gate-inject=enabled --overwrite
+
+      - name: Deploy
+        env:
+          IMAGE_REPOSITORY: ${{ inputs.image-repository }}
+          IMAGE_DIGEST: ${{ inputs.image-digest }}
+          IMAGE_TAG: ${{ inputs.image-tag }}
+          APP_IRSA_ROLE_ARN: ${{ vars.APP_IRSA_ROLE_ARN }}
+        run: |
+          IRSA_ARGS=()
+          if [ -n "$APP_IRSA_ROLE_ARN" ]; then
+            IRSA_ARGS=(--set-string "serviceAccount.annotations.eks\.amazonaws\.com/role-arn=$APP_IRSA_ROLE_ARN")
+          fi
+          helm upgrade --install "$RELEASE" "$HELM_CHART" \
+            --namespace "$NAMESPACE" \
+            --values "$HELM_CHART/values-$NAMESPACE.yaml" \
+            --set-string image.repository="$IMAGE_REPOSITORY" \
+            --set-string image.digest="$IMAGE_DIGEST" \
+            --set-string image.tag="$IMAGE_TAG" \
+            "${IRSA_ARGS[@]}" \
+            --atomic \
+            --cleanup-on-fail \
+            --history-max 10 \
+            --timeout 10m \
+            --wait
+
+      - name: Resolve app URL
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          if [ -n "$APP_URL" ]; then
+            echo "APP_URL=$APP_URL" >> "$GITHUB_ENV"; exit 0
+          fi
+          for i in $(seq 1 30); do
+            HOST=$(kubectl get ingress "$RELEASE" -n "$NAMESPACE" \
+              -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)
+            if [ -n "$HOST" ]; then
+              echo "APP_URL=http://$HOST" >> "$GITHUB_ENV"
+              echo "ALB ready: $HOST"; exit 0
+            fi
+            echo "Attempt $i/30 — waiting 10s for ALB hostname..."
+            sleep 10
+          done
+          echo "::error::ALB hostname not available after 5 minutes"
+          exit 1
+
+      - name: Smoke test
+        id: smoke
+        run: |
+          set -euo pipefail
+          # New ALBs need DNS propagation — retry generously on connection errors
+          curl -fsS --retry 12 --retry-delay 10 --retry-all-errors "$APP_URL/health"
+          curl -fsS --retry 3 --retry-delay 5 "$APP_URL/ready"
+          curl -fsS --retry 3 --retry-delay 5 "$APP_URL/products" | jq -e 'length > 0' > /dev/null
+          echo "Smoke tests passed against $APP_URL"
+
+      # helm --atomic already rolls back failed installs; this covers a release that
+      # deployed cleanly but fails its smoke test
+      - name: Roll back on failed smoke test
+        if: failure() && steps.smoke.outcome == 'failure'
+        run: |
+          if helm history "$RELEASE" -n "$NAMESPACE" --max 2 -o json | jq -e 'length > 1' > /dev/null; then
+            echo "Smoke test failed — rolling back to previous release"
+            helm rollback "$RELEASE" -n "$NAMESPACE" --wait --timeout 5m
+          fi

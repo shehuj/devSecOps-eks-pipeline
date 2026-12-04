@@ -1,6 +1,4 @@
-# Staging overrides
-replicaCount: 2
-
+# Staging overrides — mirror prod topology at smaller scale
 resources:
   requests:
     cpu: "150m"
@@ -8,3 +6,20 @@ resources:
   limits:
     cpu: "300m"
     memory: "384Mi"
+
+hpa:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 4
+  targetCPUUtilizationPercentage: 70
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+# ingress:
+#   tls:
+#     certificateArn: arn:aws:acm:<region>:<account>:certificate/<id>
+#   hosts:
+#     - host: staging.example.com
+#       paths: [{ path: /, pathType: Prefix }]
