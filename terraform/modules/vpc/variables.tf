@@ -24,3 +24,9 @@ variable "kms_deletion_window_days" {
   type        = number
   default     = 30
 }
+
+variable "flow_log_retention_days" {
+  description = "Retention for VPC flow logs in CloudWatch"
+  type        = number
+  default     = 365
+}

@@ -176,7 +176,7 @@ resource "aws_eks_cluster" "main" {
   }
 
   # Enable control plane logging
-  enabled_cluster_log_types = ["api", "audit", "authenticator", "controllerManager", "scheduler"]
+  enabled_cluster_log_types = var.cluster_log_types
 
   tags = {
     Name = "${var.project_name}-${var.environment}"
@@ -232,13 +232,18 @@ resource "aws_iam_openid_connect_provider" "eks" {
 
 # ── Managed Node Group ────────────────────────────────────────────────────────
 
+# Name is a prefix so replacements (instance types, capacity type) create the new
+# group before draining the old one — EKS respects PodDisruptionBudgets on delete.
 resource "aws_eks_node_group" "main" {
-  cluster_name    = aws_eks_cluster.main.name
-  node_group_name = "${var.project_name}-${var.environment}-nodes"
-  node_role_arn   = aws_iam_role.node.arn
-  subnet_ids      = var.private_subnet_ids
+  cluster_name           = aws_eks_cluster.main.name
+  node_group_name_prefix = "${var.project_name}-${var.environment}-nodes-"
+  node_role_arn          = aws_iam_role.node.arn
+  subnet_ids             = var.private_subnet_ids
 
-  instance_types = [var.node_instance_type]
+  # SPOT: list several same-size types so capacity can come from multiple pools.
+  # EKS handles Spot rebalance notices by draining nodes before interruption.
+  capacity_type  = var.node_capacity_type
+  instance_types = var.node_instance_types
 
   scaling_config {
     desired_size = var.node_desired_size
@@ -257,8 +262,9 @@ resource "aws_eks_node_group" "main" {
     Name = "${var.project_name}-${var.environment}-nodes"
   }
 
-  # Cluster Autoscaler owns desired_size after creation
   lifecycle {
+    create_before_destroy = true
+    # Cluster Autoscaler owns desired_size after creation
     ignore_changes = [scaling_config[0].desired_size]
   }
 

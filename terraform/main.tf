@@ -8,6 +8,7 @@ module "vpc" {
   aws_region               = var.aws_region
   single_nat_gateway       = var.single_nat_gateway
   kms_deletion_window_days = var.kms_deletion_window_days
+  flow_log_retention_days  = var.flow_log_retention_days
 }
 
 module "eks" {
@@ -23,7 +24,9 @@ module "eks" {
   cluster_log_retention_days = var.cluster_log_retention_days
   enable_container_insights  = var.enable_container_insights
   kms_deletion_window_days   = var.kms_deletion_window_days
-  node_instance_type         = var.node_instance_type
+  node_instance_types        = var.node_instance_types
+  node_capacity_type         = var.node_capacity_type
+  cluster_log_types          = var.cluster_log_types
   node_desired_size          = var.node_desired_size
   node_min_size              = var.node_min_size
   node_max_size              = var.node_max_size

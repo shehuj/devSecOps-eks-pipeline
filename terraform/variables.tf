@@ -64,10 +64,21 @@ variable "cluster_admin_role_arns" {
   default     = []
 }
 
-variable "node_instance_type" {
-  description = "EC2 instance type for EKS worker nodes"
+variable "node_instance_types" {
+  description = "EC2 instance types for EKS worker nodes. Use one size (same vCPU/memory) — Cluster Autoscaler assumes identical nodes within a group."
+  type        = list(string)
+  default     = ["t3.medium"]
+}
+
+variable "node_capacity_type" {
+  description = "ON_DEMAND or SPOT. SPOT is ~60-70% cheaper but nodes can be reclaimed with 2 minutes' notice — dev/staging only."
   type        = string
-  default     = "t3.medium"
+  default     = "ON_DEMAND"
+
+  validation {
+    condition     = contains(["ON_DEMAND", "SPOT"], var.node_capacity_type)
+    error_message = "node_capacity_type must be ON_DEMAND or SPOT."
+  }
 }
 
 variable "node_desired_size" {
@@ -86,6 +97,12 @@ variable "node_max_size" {
   description = "Maximum number of EKS worker nodes"
   type        = number
   default     = 3
+}
+
+variable "cluster_log_types" {
+  description = "EKS control-plane log types sent to CloudWatch. 'audit' is usually the largest by volume."
+  type        = list(string)
+  default     = ["api", "audit", "authenticator", "controllerManager", "scheduler"]
 }
 
 variable "cluster_log_retention_days" {
@@ -113,6 +130,12 @@ variable "enable_container_insights" {
 }
 
 # ── Networking ───────────────────────────────────────────────────────────────
+
+variable "flow_log_retention_days" {
+  description = "Retention for VPC flow logs in CloudWatch"
+  type        = number
+  default     = 365
+}
 
 variable "single_nat_gateway" {
   description = "Use one NAT gateway for all AZs (cheaper, but an AZ outage cuts egress for every private subnet). Set false in prod for one NAT per AZ."

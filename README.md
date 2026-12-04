@@ -131,6 +131,27 @@ Or use **Actions → Infrastructure → Run workflow** and pick the environment 
 git push origin dev
 ```
 
+## Cost
+
+Rough us-east-1 on-demand estimates (verify with the AWS Pricing Calculator):
+
+| Environment | Profile | ~$/month |
+|---|---|---|
+| dev | Spot t3/t3a.medium ×2, 1 NAT, no Container Insights, api+authenticator logs, 30-day retention | ~$200–$230 |
+| staging | On-demand t3.large ×2, 1 NAT, full logging | ~$290 |
+| prod | On-demand m6i.large ×3 (up to 9), NAT per AZ, full logging, + Redis/WAF when added | ~$530–$570 |
+
+Fixed costs dominate dev: EKS control plane ($73), NAT gateway (~$33), ALB (~$22), public IPv4 (~$15).
+An S3 gateway endpoint (free) keeps ECR image-layer pulls off the NAT in every environment.
+
+> **EKS extended support:** a Kubernetes version past EKS standard support bills the control plane at
+> $0.60/hr (~$438/month) instead of $0.10/hr. Check with
+> `aws eks describe-cluster-versions --query 'clusterVersions[?clusterVersion==\`1.33\`]'` and keep
+> `eks_cluster_version` (and `cluster_autoscaler_image_tag`) on a standard-support version.
+
+The dev profile intentionally relaxes three Checkov controls that the CI gate enforces on the defaults
+(used by staging/prod): CKV_AWS_37 (all control-plane log types), and CKV_AWS_338 ×2 (365-day log retention).
+
 ## Before go-live (prod checklist)
 
 - [ ] Restrict `cluster_endpoint_public_access_cidrs` in `env/prod.tfvars` (or deploy from self-hosted runners in the VPC)

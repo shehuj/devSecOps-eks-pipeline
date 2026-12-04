@@ -28,9 +28,21 @@ variable "private_subnet_ids" {
   type        = list(string)
 }
 
-variable "node_instance_type" {
-  description = "EC2 instance type for worker nodes"
+variable "node_instance_types" {
+  description = "EC2 instance types for worker nodes (same vCPU/memory size)"
+  type        = list(string)
+}
+
+variable "node_capacity_type" {
+  description = "ON_DEMAND or SPOT"
   type        = string
+  default     = "ON_DEMAND"
+}
+
+variable "cluster_log_types" {
+  description = "Control-plane log types to send to CloudWatch"
+  type        = list(string)
+  default     = ["api", "audit", "authenticator", "controllerManager", "scheduler"]
 }
 
 variable "node_desired_size" {

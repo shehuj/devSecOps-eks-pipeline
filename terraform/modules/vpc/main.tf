@@ -124,6 +124,19 @@ moved {
   to   = aws_route_table.private[0]
 }
 
+# S3 gateway endpoint (free): ECR image layers are served from S3, so node image
+# pulls and other S3 traffic skip the NAT gateway and its per-GB processing charge.
+resource "aws_vpc_endpoint" "s3" {
+  vpc_id            = aws_vpc.main.id
+  service_name      = "com.amazonaws.${var.aws_region}.s3"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = aws_route_table.private[*].id
+
+  tags = {
+    Name = "${local.cluster_name}-s3-endpoint"
+  }
+}
+
 resource "aws_route_table_association" "public" {
   count          = length(local.azs)
   subnet_id      = aws_subnet.public[count.index].id
@@ -203,8 +216,8 @@ resource "aws_kms_key" "flow_log" {
 
 resource "aws_cloudwatch_log_group" "flow_log" {
   name              = "/aws/vpc/${local.cluster_name}/flow-logs"
-  retention_in_days = 365                      # CKV_AWS_338: minimum 1 year
-  kms_key_id        = aws_kms_key.flow_log.arn # CKV_AWS_158
+  retention_in_days = var.flow_log_retention_days # CKV_AWS_338: default 365
+  kms_key_id        = aws_kms_key.flow_log.arn    # CKV_AWS_158
 
   tags = {
     Name = "${local.cluster_name}-flow-logs"
