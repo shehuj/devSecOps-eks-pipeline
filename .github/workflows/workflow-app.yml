@@ -6,6 +6,9 @@ name: App Pipeline — Scan → Build → Sign → Deploy
 #   push to main → dev → staging → prod   (staging/prod only when repo var
 #                                          ENABLE_PROMOTION == 'true'; gate them
 #                                          with required reviewers on the environments)
+#   manual run (workflow_dispatch)         → redeploy the selected branch
+#   after a successful Infrastructure apply of dev on main → redeploy main
+#     (so a teardown + infra rebuild brings the app back without a code push)
 
 on:
   push:
@@ -22,6 +25,11 @@ on:
       - 'helm/**'
       - '.github/workflows/workflow-app.yml'
       - '.github/workflows/workflow-deploy.yml'
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Infrastructure — Terraform EKS Provisioning"]
+    types: [completed]
+    branches: [main]
 
 permissions: {}   # granted per job
 
@@ -35,10 +43,44 @@ env:
   PYTHON_VERSION: "3.13"   # keep in sync with app/Dockerfile
 
 jobs:
+# ── Gate ────────────────────────────────────────────────────────────────────────
+# Infra-triggered runs only continue when the Infrastructure run actually applied
+# dev (not a PR plan, a plan-only run, a destroy, or a failure).
+  gate:
+    name: Gate
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Check trigger
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          INFRA_RUN_ID: ${{ github.event.workflow_run.id }}
+          INFRA_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          if [ "$EVENT" != "workflow_run" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          APPLIED=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INFRA_RUN_ID/jobs" \
+            --jq '[.jobs[] | select(.name == "Terraform Apply (dev)" and .conclusion == "success")] | length')
+          if [ "$INFRA_CONCLUSION" = "success" ] && [ "$APPLIED" -ge 1 ]; then
+            echo "Infrastructure run $INFRA_RUN_ID applied dev — redeploying the app"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Infrastructure run $INFRA_RUN_ID did not apply dev (conclusion: $INFRA_CONCLUSION) — skipping"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
 # ── Secret Scan ─────────────────────────────────────────────────────────────────
   secret-scan:
     name: Secret Scan (TruffleHog)
     runs-on: ubuntu-latest
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     permissions:
       contents: read
     steps:
@@ -55,6 +97,8 @@ jobs:
   sast:
     name: SAST — Bandit (Python)
     runs-on: ubuntu-latest
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     permissions:
       contents: read
     steps:
@@ -84,6 +128,8 @@ jobs:
   sca:
     name: SCA — pip-audit
     runs-on: ubuntu-latest
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     permissions:
       contents: read
     steps:
@@ -114,6 +160,8 @@ jobs:
   iac-scan:
     name: IaC, Helm & Dockerfile Scan
     runs-on: ubuntu-latest
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     permissions:
       contents: read
       security-events: write   # SARIF upload
@@ -181,6 +229,8 @@ jobs:
   unit-tests:
     name: Unit Tests (pytest)
     runs-on: ubuntu-latest
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     permissions:
       contents: read
     steps:
@@ -213,14 +263,14 @@ jobs:
     name: Build → Scan → Push → Sign (ECR)
     runs-on: ubuntu-latest
     needs: [secret-scan, sast, sca, iac-scan, unit-tests]
-    if: github.event_name == 'push'   # PRs: scan only, nothing is pushed
+    if: github.event_name != 'pull_request'   # PRs: scan only, nothing is pushed
     permissions:
       contents: read
       id-token: write          # OIDC → AWS, and keyless cosign signing
       security-events: write   # SARIF upload
     outputs:
       image-repository: ${{ steps.meta.outputs.repository }}
-      image-digest: ${{ steps.push.outputs.digest }}
+      image-digest: ${{ steps.push.outputs.digest || steps.existing.outputs.digest }}
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -242,11 +292,30 @@ jobs:
           echo "repository=$REPO" >> "$GITHUB_OUTPUT"
           echo "image=$REPO:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
 
+      # Re-runs of an already-released commit (manual or after an infra rebuild that
+      # kept ECR) reuse the pushed, scanned and signed image: the repo is IMMUTABLE,
+      # so the tag and the cosign signature tag can't be written twice.
+      - name: Reuse existing image for this commit
+        id: existing
+        run: |
+          DIGEST=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$GITHUB_SHA" --query 'imageDetails[0].imageDigest' \
+            --output text 2>/dev/null || true)
+          if [ -n "$DIGEST" ] && [ "$DIGEST" != "None" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+            echo "Image for $GITHUB_SHA already in ECR ($DIGEST) — skipping build, scan, push and sign"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up Docker Buildx
+        if: steps.existing.outputs.exists != 'true'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Build image (local, for scanning)
         id: build
+        if: steps.existing.outputs.exists != 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: app/
@@ -262,6 +331,7 @@ jobs:
       # Blocking gate: fixable CRITICAL/HIGH CVEs stop the pipeline before anything is pushed.
       # Table output first so the CVE IDs are readable in the job log.
       - name: Trivy — image scan (blocking)
+        if: steps.existing.outputs.exists != 'true'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
@@ -298,6 +368,7 @@ jobs:
           category: trivy-image
 
       - name: Trivy — generate SBOM (CycloneDX)
+        if: steps.existing.outputs.exists != 'true'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
@@ -307,6 +378,7 @@ jobs:
           skip-setup-trivy: true
 
       - name: Upload SBOM artifact
+        if: steps.existing.outputs.exists != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sbom-${{ github.sha }}
@@ -316,6 +388,7 @@ jobs:
       # Push only after the scan passes. IMMUTABLE repo: the SHA tag is written once.
       - name: Push image to ECR
         id: push
+        if: steps.existing.outputs.exists != 'true'
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
         run: |
@@ -325,11 +398,13 @@ jobs:
           echo "Pushed $IMAGE ($DIGEST)"
 
       - name: Install cosign
+        if: steps.existing.outputs.exists != 'true'
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
       # Keyless signing: identity = this workflow on this ref, recorded in the public
       # Rekor transparency log. Deploys verify it before rolling out.
       - name: Sign image and attach SBOM attestation
+        if: steps.existing.outputs.exists != 'true'
         env:
           IMAGE_REF: ${{ steps.meta.outputs.repository }}@${{ steps.push.outputs.digest }}
         run: |
