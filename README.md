@@ -8,7 +8,7 @@ End-to-end DevSecOps pipeline: **code → scan → build → sign → deploy** t
 |-------|-----------|
 | App | Python 3.13 Flask (flask-store), gunicorn, Prometheus metrics |
 | Container registry | Amazon ECR (`talatwo-flask-store`, shared by all environments) |
-| Container orchestration | Amazon EKS (`talatwo-<env>`, Kubernetes 1.33) |
+| Container orchestration | Amazon EKS (`talatwo-<env>`, Kubernetes 1.37) |
 | Cluster add-ons | AWS Load Balancer Controller, metrics-server, Cluster Autoscaler, Container Insights |
 | Infrastructure as Code | Terraform >= 1.10, AWS provider ~> 5.0 |
 | CI/CD | GitHub Actions (all actions pinned to commit SHAs, Dependabot-managed) |
@@ -146,8 +146,12 @@ An S3 gateway endpoint (free) keeps ECR image-layer pulls off the NAT in every e
 
 > **EKS extended support:** a Kubernetes version past EKS standard support bills the control plane at
 > $0.60/hr (~$438/month) instead of $0.10/hr. Check with
-> `aws eks describe-cluster-versions --query 'clusterVersions[?clusterVersion==\`1.33\`]'` and keep
+> `aws eks describe-cluster-versions --query 'clusterVersions[?clusterVersion==\`1.37\`]'` and keep
 > `eks_cluster_version` (and `cluster_autoscaler_image_tag`) on a standard-support version.
+
+Version upgrades: EKS moves one minor version per apply. To upgrade an existing cluster, bump
+`eks_cluster_version` one step at a time and set `cluster_autoscaler_image_tag` to the matching
+`v1.<minor>.x` each time; managed add-on versions follow automatically.
 
 The dev profile intentionally relaxes three Checkov controls that the CI gate enforces on the defaults
 (used by staging/prod): CKV_AWS_37 (all control-plane log types), and CKV_AWS_338 ×2 (365-day log retention).

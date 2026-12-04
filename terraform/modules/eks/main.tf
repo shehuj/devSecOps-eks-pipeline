@@ -255,7 +255,7 @@ resource "aws_eks_node_group" "main" {
     max_unavailable = 1
   }
 
-  # AL2023 — AL2 support ends 2025-11-26 and is not available for EKS 1.33+
+  # AL2023 — AL2 support ends 2025-11-26 and is not available for EKS 1.33+ (cluster runs 1.37)
   ami_type = "AL2023_x86_64_STANDARD"
 
   tags = {

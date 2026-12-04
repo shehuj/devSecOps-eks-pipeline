@@ -44,7 +44,7 @@ variable "existing_github_actions_role_name" {
 variable "eks_cluster_version" {
   description = "Kubernetes version for the EKS cluster"
   type        = string
-  default     = "1.33"
+  default     = "1.37" # EKS standard support until 2027-11-30
 }
 
 variable "cluster_endpoint_public_access_cidrs" {
@@ -172,5 +172,10 @@ variable "budget_alert_emails" {
 variable "cluster_autoscaler_image_tag" {
   description = "Cluster Autoscaler image tag — its minor version must match eks_cluster_version"
   type        = string
-  default     = "v1.33.6"
+  default     = "v1.37.0"
+
+  validation {
+    condition     = startswith(var.cluster_autoscaler_image_tag, "v${var.eks_cluster_version}.")
+    error_message = "cluster_autoscaler_image_tag must match eks_cluster_version (e.g. v1.37.x for 1.37)."
+  }
 }
