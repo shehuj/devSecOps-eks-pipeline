@@ -163,7 +163,6 @@ The dev profile intentionally relaxes three Checkov controls that the CI gate en
 - [ ] Provision Redis (e.g. ElastiCache with TLS) and set `redis.existingSecret` — without it carts are per-pod and lost on restart
 - [ ] Use separate, least-privilege GitHub Actions roles per environment
 - [ ] Set `monthly_budget_usd` / `budget_alert_emails` and activate the `Environment` cost-allocation tag
-- [ ] After the first dev apply, set `adopt_existing_cluster_log_group = false` in `env/dev.tfvars`
 - [ ] Once the vpc-cni add-on runs with its IRSA role, remove the `node_cni` policy attachment (see TODO in `modules/eks/main.tf`)
 
 ## AWS IAM Role
