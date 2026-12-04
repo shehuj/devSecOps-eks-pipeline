@@ -41,7 +41,7 @@ Push to dev / main (PRs run the scan stage only)
 
 | Workflow | Trigger | Purpose |
 |----------|---------|---------|
-| `workflow-app.yml` | Push to `main`/`dev`, PR | Scans → build → sign → deploy dev (→ staging → prod) |
+| `workflow-app.yml` | Push to `main`/`dev`, PR, manual, after a successful Infrastructure apply of dev on `main` | Scans → build → sign → deploy dev (→ staging → prod). Re-runs of a released commit reuse its signed image |
 | `workflow-deploy.yml` | Called by `workflow-app.yml` | Reusable: verify signature, helm deploy by digest, smoke test, rollback |
 | `workflow-infra.yml` | PR / push to `main` (`terraform/**`), manual | Checkov + Trivy → fmt/validate → plan (PR comment) → approved apply. Manual: plan/apply/destroy per environment |
 | `workflow-security.yml` | Nightly 02:00 UTC, manual | Gitleaks history, pip-audit, OWASP DepCheck, Trivy on latest ECR image, full Checkov |
