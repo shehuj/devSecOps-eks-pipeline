@@ -20,7 +20,7 @@ cluster_log_retention_days = 30
 flow_log_retention_days    = 30
 kms_deletion_window_days   = 7
 
-# One-time: imports the log group EKS auto-created for the existing dev cluster.
-# Set back to false after the first successful apply (and before any destroy/re-create),
-# otherwise a fresh create fails trying to import a log group that no longer exists.
-adopt_existing_cluster_log_group = true
+# No dev cluster exists yet, so Terraform creates the control-plane log group itself.
+# Only set true (for one apply) when adopting a log group EKS auto-created for a
+# cluster that predates Terraform managing it.
+adopt_existing_cluster_log_group = false
